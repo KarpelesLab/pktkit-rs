@@ -834,8 +834,8 @@ impl L2Hub {
                 // hit.
                 if let Some(action) = dst.mode.egress(vlan)
                     && let Some(out) = egress.apply(action)
+                    && self.stats.sent(dst.dev.send(out))
                 {
-                    let _ = dst.dev.send(out);
                     self.stats.record_forwarded(1);
                 } else {
                     self.stats.record_dropped();
@@ -952,8 +952,8 @@ impl L2Hub {
             }
             if let Some(action) = p.mode.egress(vlan)
                 && let Some(out) = egress.apply(action)
+                && self.stats.sent(p.dev.send(out))
             {
-                let _ = p.dev.send(out);
                 sent += 1;
             }
         }
@@ -1084,6 +1084,31 @@ mod tests {
         handle.close();
         handle.close();
         assert_eq!(hub.stats().dropped, 1);
+    }
+
+    #[test]
+    fn failed_copies_count_separately_from_dropped_frames() {
+        let hub = Arc::new(L2Hub::new());
+        let a = MacAddr([2, 0, 0, 0, 0, 1]);
+        let b = MacAddr([2, 0, 0, 0, 0, 2]);
+        let source = hub.connect(Sink::default());
+        let port = Arc::new(crate::PipeL2::new(b));
+        let failed = hub.connect(port.clone());
+        port.set_handler(Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())));
+        let send = |dst, src, id| {
+            let frame = build_frame(dst, src, EtherType::IPV4, &[0; 20]);
+            hub.forward_from(Frame::from_slice(&frame), id);
+        };
+        send(a, b, failed.id); // Learn B while successfully flooding to A.
+        send(b, a, source.id);
+        send(MacAddr::broadcast(), a, source.id);
+        let _another = hub.connect(Sink::default());
+        send(MacAddr::broadcast(), a, source.id);
+        let s = hub.stats();
+        assert_eq!(
+            (s.forwarded, s.flooded, s.dropped, s.send_errors),
+            (0, 2, 2, 3)
+        );
     }
 
     #[test]

@@ -271,8 +271,7 @@ impl L3Hub {
         if pkt.is_broadcast() || pkt.is_multicast() {
             let mut sent = 0u64;
             for p in &ports {
-                if p.id != source_id {
-                    let _ = p.dev.send(pkt);
+                if p.id != source_id && self.stats.sent(p.dev.send(pkt)) {
                     sent += 1;
                 }
             }
@@ -311,8 +310,11 @@ impl L3Hub {
             self.time_exceeded(pkt, &ports, source_id);
             return;
         }
-        let _ = out.dev.send(fwd);
-        self.stats.record_forwarded(1);
+        if self.stats.sent(out.dev.send(fwd)) {
+            self.stats.record_forwarded(1);
+        } else {
+            self.stats.record_dropped();
+        }
     }
 
     /// Where a unicast packet to `dst` from `source_id` goes; the rules are
@@ -400,7 +402,7 @@ impl L3Hub {
             return;
         }
         if let Some(p) = ports.iter().find(|p| p.id == source_id) {
-            let _ = p.dev.send(Packet::from_slice(&reply));
+            self.stats.sent(p.dev.send(Packet::from_slice(&reply)));
         }
     }
 
@@ -586,6 +588,25 @@ mod tests {
 
     fn count(s: &Sink) -> usize {
         s.inner.lock().unwrap().len()
+    }
+
+    #[test]
+    fn failed_copies_count_separately_from_dropped_packets() {
+        let hub = Arc::new(L3Hub::new());
+        let source = hub.connect(sink("10.0.0.1/24"));
+        let port = Arc::new(PipeL3::new("10.0.0.2/24".parse().unwrap()));
+        let _failed = hub.connect(port.clone());
+        port.set_handler(Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())));
+        let send = |dst| hub.route(Packet::from_slice(&v4([10, 0, 0, 1], dst)), source.id);
+        send([10, 0, 0, 2]);
+        send([255; 4]);
+        let _another = hub.connect(Sink::default());
+        send([255; 4]);
+        let s = hub.stats();
+        assert_eq!(
+            (s.forwarded, s.flooded, s.dropped, s.send_errors),
+            (0, 1, 2, 3)
+        );
     }
 
     #[test]
