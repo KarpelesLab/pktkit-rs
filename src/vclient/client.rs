@@ -375,6 +375,35 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn established_tcp_connections_match_the_local_address() {
+        let a = Client::new(ClientConfig::default().prefix("10.0.0.1/24".parse().unwrap()));
+        let b = Client::new(ClientConfig::default().prefix("10.0.0.2/24".parse().unwrap()));
+        crate::connect_l3(a.clone(), b.clone());
+        let listener = b.listen_tcp(80).unwrap();
+        let conn = a.dial_tcp("10.0.0.2:80".parse().unwrap()).unwrap();
+        let accepted = listener.accept().unwrap();
+        accepted.set_nonblocking(true);
+
+        // An established flow remains bound to the old address after
+        // renumbering. Send a valid segment to the new address.
+        let new: IpPrefix = "10.0.0.3/24".parse().unwrap();
+        b.set_addr(new).unwrap();
+        a.set_handler(Arc::new(move |p| {
+            let mut bytes = p.to_vec();
+            let other = Packet::from_mut(&mut bytes);
+            other.set_dst_addr(new.addr());
+            other.recompute_checksums();
+            b.send(other)
+        }));
+        conn.write(b"test").unwrap();
+        assert_eq!(
+            accepted.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
     /// A listener on the client's own address follows it when it changes.
     #[test]
     fn listener_follows_the_clients_address() {

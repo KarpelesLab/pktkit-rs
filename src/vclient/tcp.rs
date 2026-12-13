@@ -54,6 +54,7 @@ const HOUSEKEEPING: Duration = Duration::from_millis(100);
 /// 4-tuple identifying a connection from the client's point of view.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct ConnKey {
+    pub local_ip: IpAddr,
     pub local_port: u16,
     pub remote: IpAddr,
     pub remote_port: u16,
@@ -63,7 +64,6 @@ pub(crate) struct ConnKey {
 /// table; the user holds a [`TcpConn`] wrapping the same `Arc`.
 pub(crate) struct ConnState {
     pub key: ConnKey,
-    pub local_ip: IpAddr,
     conn: Mutex<Conn>,
     /// Notified whenever the connection's readable/writable/closed status may
     /// have changed (inbound data, state transition).
@@ -107,7 +107,6 @@ struct Outbox {
 impl ConnState {
     fn new(
         key: ConnKey,
-        local_ip: IpAddr,
         conn: Conn,
         sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
         alarm: Arc<Alarm>,
@@ -115,7 +114,6 @@ impl ConnState {
     ) -> Arc<ConnState> {
         Arc::new(ConnState {
             key,
-            local_ip,
             conn: Mutex::new(conn),
             signal: Condvar::new(),
             sink,
@@ -191,7 +189,7 @@ impl ConnState {
         let marks = conn.ecn_marks(&segments);
         let mut out = self.outbox.lock().unwrap();
         for (seg, ecn) in segments.iter().zip(marks) {
-            let mut pkt = wrap_segment(self.local_ip, self.key.remote, seg);
+            let mut pkt = wrap_segment(self.key.local_ip, self.key.remote, seg);
             if ecn != IpEcn::NOT_ECT {
                 crate::packet::set_ip_ecn(&mut pkt, ecn.0);
             }
@@ -360,7 +358,7 @@ impl TcpConn {
 
     /// Local socket address.
     pub fn local_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.state.local_ip, self.state.key.local_port)
+        SocketAddr::new(self.state.key.local_ip, self.state.key.local_port)
     }
 
     /// Remote socket address.
@@ -1034,6 +1032,7 @@ impl TcpStack {
         let local_port = pick_port(&mut self.next_port.lock().unwrap(), local_ip, remote, |p| {
             listeners.contains_key(&p)
                 || conns.contains_key(&ConnKey {
+                    local_ip,
                     local_port: p,
                     remote: remote.ip(),
                     remote_port: remote.port(),
@@ -1051,18 +1050,12 @@ impl TcpStack {
         };
         let conn = Conn::new(self.tuning.apply(cfg));
         let key = ConnKey {
+            local_ip,
             local_port,
             remote: remote.ip(),
             remote_port: remote.port(),
         };
-        let state = ConnState::new(
-            key,
-            local_ip,
-            conn,
-            self.sink.clone(),
-            self.alarm.clone(),
-            None,
-        );
+        let state = ConnState::new(key, conn, self.sink.clone(), self.alarm.clone(), None);
         conns.insert(key, state.clone());
         drop(conns);
 
@@ -1249,6 +1242,7 @@ impl TcpStack {
         let ecn = IpEcn::from_bits(crate::packet::ip_ecn(pkt));
         // Inbound: packet src=remote, dst=us. Key uses remote = src.
         let key = ConnKey {
+            local_ip: dst,
             local_port: seg.dst_port,
             remote: src,
             remote_port: seg.src_port,
@@ -1431,10 +1425,9 @@ impl TcpStack {
         ecn: IpEcn,
     ) {
         let conn = Conn::new(self.passive_config(local_ip, remote, syn));
-        let key = passive_key(remote, syn);
+        let key = passive_key(local_ip, remote, syn);
         let state = ConnState::new(
             key,
-            local_ip,
             conn,
             self.sink.clone(),
             self.alarm.clone(),
@@ -1486,14 +1479,13 @@ impl TcpStack {
         mss: u16,
     ) {
         let conn = Conn::new(self.passive_config(local_ip, remote, ack));
-        let key = passive_key(remote, ack);
+        let key = passive_key(local_ip, remote, ack);
         let pending = PendingAccept {
             listener,
             half_open: false,
         };
         let state = ConnState::new(
             key,
-            local_ip,
             conn,
             self.sink.clone(),
             self.alarm.clone(),
@@ -1543,10 +1535,9 @@ impl TcpStack {
     ) {
         let mut conn = Conn::new(self.passive_config(local_ip, remote, ack));
         conn.accept_cookie_syn_received(ack, ack.ack.wrapping_sub(1), mss);
-        let key = passive_key(remote, ack);
+        let key = passive_key(local_ip, remote, ack);
         let state = ConnState::new(
             key,
-            local_ip,
             conn,
             self.sink.clone(),
             self.alarm.clone(),
@@ -1645,6 +1636,7 @@ impl TcpStack {
             return true;
         };
         let key = ConnKey {
+            local_ip: ours,
             local_port: u16::from_be_bytes([tcp[0], tcp[1]]),
             remote,
             remote_port: u16::from_be_bytes([tcp[2], tcp[3]]),
@@ -1653,7 +1645,7 @@ impl TcpStack {
         let Some(state) = self.conns.lock().unwrap().get(&key).cloned() else {
             return true;
         };
-        if state.local_ip != ours || pkt.dst_addr() != Some(ours) {
+        if pkt.dst_addr() != Some(ours) {
             return true;
         }
         let mut conn = state.conn.lock().unwrap();
@@ -1724,8 +1716,9 @@ impl FastOpenEntry {
     }
 }
 
-fn passive_key(remote: IpAddr, seg: &Segment) -> ConnKey {
+fn passive_key(local_ip: IpAddr, remote: IpAddr, seg: &Segment) -> ConnKey {
     ConnKey {
+        local_ip,
         local_port: seg.dst_port,
         remote,
         remote_port: seg.src_port,
@@ -1971,7 +1964,6 @@ mod tests {
         // TIME-WAIT.
         let new = ConnState::new(
             old.key,
-            old.local_ip,
             Conn::new(ConnConfig::default()),
             stack.sink.clone(),
             stack.alarm.clone(),
@@ -2224,6 +2216,7 @@ mod tests {
         };
         let state_of = |port: u16| {
             let key = ConnKey {
+                local_ip: IpAddr::V4(US),
                 local_port: 80,
                 remote: IpAddr::V4(PEER),
                 remote_port: port,
@@ -2522,6 +2515,7 @@ mod tests {
         assert_eq!(conns.len(), MAX_TIME_WAIT);
         for (i, &port) in ports.iter().enumerate() {
             let key = ConnKey {
+                local_ip: IpAddr::V4(US),
                 local_port: 80,
                 remote: IpAddr::V4(PEER),
                 remote_port: port,

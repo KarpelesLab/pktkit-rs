@@ -21,6 +21,7 @@ use std::time::Duration;
 /// 4-tuple key for a connected UDP socket, from the client's point of view.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct UdpKey {
+    pub local_ip: IpAddr,
     pub local_port: u16,
     pub remote: IpAddr,
     pub remote_port: u16,
@@ -28,7 +29,6 @@ pub(crate) struct UdpKey {
 
 pub(crate) struct UdpState {
     key: UdpKey,
-    local_ip: IpAddr,
     rx: Mutex<RxQueue>,
     signal: Condvar,
     sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
@@ -128,7 +128,7 @@ impl core::fmt::Debug for UdpConn {
 impl UdpConn {
     /// Local socket address.
     pub fn local_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.state.local_ip, self.state.key.local_port)
+        SocketAddr::new(self.state.key.local_ip, self.state.key.local_port)
     }
 
     /// The remote this socket is connected to.
@@ -174,7 +174,7 @@ impl UdpConn {
             ));
         }
         let pkt = wrap_udp(
-            self.state.local_ip,
+            self.state.key.local_ip,
             self.state.key.local_port,
             self.state.key.remote,
             self.state.key.remote_port,
@@ -272,19 +272,20 @@ impl UdpStack {
         }
         let local_port = pick_port(&mut self.next_port.lock().unwrap(), local_ip, remote, |p| {
             conns.contains_key(&UdpKey {
+                local_ip,
                 local_port: p,
                 remote: remote.ip(),
                 remote_port: remote.port(),
             })
         })?;
         let key = UdpKey {
+            local_ip,
             local_port,
             remote: remote.ip(),
             remote_port: remote.port(),
         };
         let state = Arc::new(UdpState {
             key,
-            local_ip,
             rx: Mutex::new(RxQueue::default()),
             signal: Condvar::new(),
             sink: self.sink.clone(),
@@ -348,6 +349,7 @@ impl UdpStack {
         let payload = &udp[8..len];
         // Inbound: packet src=remote, dst=us. Key by remote = src.
         let key = UdpKey {
+            local_ip: dst,
             local_port: dst_port,
             remote: src,
             remote_port: src_port,
@@ -402,6 +404,7 @@ impl UdpStack {
             return true;
         }
         let key = UdpKey {
+            local_ip: ours,
             local_port: u16::from_be_bytes([udp[0], udp[1]]),
             remote,
             remote_port: u16::from_be_bytes([udp[2], udp[3]]),
@@ -409,9 +412,6 @@ impl UdpStack {
         let Some(state) = self.conns.lock().unwrap().get(&key).cloned() else {
             return true;
         };
-        if state.local_ip != ours {
-            return true;
-        }
         // Under the rx lock, so a reader between its checks and its wait
         // cannot miss the wakeup.
         let _rx = state.rx.lock().unwrap();
@@ -527,6 +527,17 @@ mod tests {
             .unwrap();
         conn.send(b"query").unwrap();
         assert_eq!(captured.lock().unwrap().len(), 1);
+
+        // A valid checksum and matching ports do not make a datagram
+        // addressed to another host ours.
+        let other = wrap_udp_v4(
+            Ipv4Addr::new(10, 0, 0, 1),
+            53,
+            Ipv4Addr::new(10, 0, 0, 3),
+            conn.local_addr().port(),
+            b"wrong host",
+        );
+        assert!(!stack.handle_inbound(Packet::from_slice(&other)));
 
         // Craft an inbound reply 10.0.0.1:53 -> 10.0.0.2:<local>.
         let reply = wrap_udp_v4(
