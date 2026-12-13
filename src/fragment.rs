@@ -38,7 +38,8 @@ const MAX_FRAGMENT_OFFSET: usize = 0x1FFF * 8;
 /// What [`fragment`] decided to do with a packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fragmentation {
-    /// The packet already fits the MTU; send it unchanged.
+    /// The declared IP packet fits the MTU. Send its [`Packet::total_len`]
+    /// bytes, excluding any trailing link-layer padding.
     Fits,
     /// The packet was split. Fragments are in offset order and each is a
     /// complete IPv4 packet with its header checksum computed.
@@ -64,7 +65,7 @@ pub fn fragment(pkt: &Packet, mtu: usize) -> Fragmentation {
         4 => fragment_ipv4(pkt, mtu),
         // A router must not fragment IPv6; only the source may.
         6 => {
-            if pkt.len() <= mtu {
+            if pkt.is_valid() && pkt.total_len() <= pkt.len().min(mtu) {
                 Fragmentation::Fits
             } else {
                 Fragmentation::NotFragmentable
@@ -326,6 +327,19 @@ mod tests {
         // But one that fits is fine.
         assert_eq!(
             fragment(Packet::from_slice(&buf), 9000),
+            Fragmentation::Fits
+        );
+        for len in [8, 39, 40, buf.len() - 1] {
+            assert_eq!(
+                fragment(Packet::from_slice(&buf[..len]), 9000),
+                Fragmentation::NotFragmentable
+            );
+        }
+        let mtu = buf.len();
+        let mut padded = buf;
+        padded.extend_from_slice(&[0; 12]);
+        assert_eq!(
+            fragment(Packet::from_slice(&padded), mtu),
             Fragmentation::Fits
         );
     }

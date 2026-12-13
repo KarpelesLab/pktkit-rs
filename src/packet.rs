@@ -837,17 +837,14 @@ impl Packet {
     }
 
     /// Upper-layer payload: the bytes of the transport header and everything
-    /// after it, with IPv6 extension headers already skipped.
+    /// after it, with IPv6 extension headers already skipped. Empty when the
+    /// declared packet extends past the supplied buffer.
     pub fn transport_payload(&self) -> &[u8] {
         match self.version() {
             4 => self.ipv4_payload(),
             6 => {
                 let (_, off) = self.ipv6_transport();
-                let end = (40 + self.ipv6_payload_len() as usize).min(self.0.len());
-                if off >= end {
-                    return &[];
-                }
-                &self.0[off..end]
+                self.0.get(off..self.total_len()).unwrap_or_default()
             }
             _ => &[],
         }
@@ -866,11 +863,8 @@ impl Packet {
             }
             6 => {
                 let (_, off) = self.ipv6_transport();
-                let end = (40 + self.ipv6_payload_len() as usize).min(self.0.len());
-                if off >= end {
-                    return &mut [];
-                }
-                &mut self.0[off..end]
+                let end = self.total_len();
+                self.0.get_mut(off..end).unwrap_or_default()
             }
             _ => &mut [],
         }
@@ -1004,7 +998,7 @@ impl Packet {
     /// Returns `None` when there is nothing to check: an unsupported protocol,
     /// a fragment (the transport header is incomplete), a truncated packet, or
     /// an IPv4 UDP datagram carrying checksum 0, which RFC 768 defines as
-    /// "not computed".
+    /// "not computed". IPv6 requires a UDP checksum and a zero field fails.
     ///
     /// A UDP checksum covers the datagram as its Length field gives it, not
     /// whatever follows in the IP payload (Ethernet padding, say). A Length
@@ -1019,8 +1013,8 @@ impl Packet {
         match proto {
             Protocol::TCP if payload.len() >= 20 => {}
             Protocol::UDP if payload.len() >= 8 => {
-                if payload[6..8] == [0, 0] && self.version() == 4 {
-                    return None;
+                if payload[6..8] == [0, 0] {
+                    return (self.version() == 6).then_some(false);
                 }
                 match udp_len(payload) {
                     Some(len) => payload = &payload[..len],
@@ -1796,6 +1790,34 @@ mod tests {
         let off = p.len() - udp.len();
         let at_hop = transport_checksum(Protocol::UDP, src.into(), hop.into(), &udp);
         assert_eq!(u16::from_be_bytes([p[off + 6], p[off + 7]]), at_hop);
+    }
+
+    #[test]
+    fn ipv6_udp_must_be_complete_and_have_a_checksum() {
+        use crate::build::{build_ipv6, build_udp};
+        let src: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let dst: Ipv6Addr = "2001:db8::2".parse().unwrap();
+        let make = |data: &[u8]| build_udp(src.into(), dst.into(), 1, 2, data);
+        // Put the checksum of a zero word into that word, giving a zero
+        // checksum encoded as all ones. Both encodings sum to 0xffff.
+        let udp = make(&make(&[0; 2])[6..8]);
+        assert_eq!(&udp[6..8], &[255, 255]);
+        let mut buf = build_ipv6(src, dst, Protocol::UDP, 64, &udp);
+        assert_eq!(
+            Packet::from_slice(&buf).verify_transport_checksum(),
+            Some(true)
+        );
+        buf[46..48].fill(0);
+        let pkt = Packet::from_mut(&mut buf);
+        assert_eq!(pkt.verify_transport_checksum(), Some(false));
+        assert!(pkt.recompute_transport_checksum());
+        assert_eq!(pkt.verify_transport_checksum(), Some(true));
+        pkt.set_ipv6_payload_len(udp.len() as u16 + 1);
+        assert!(pkt.transport_payload().is_empty());
+        assert!(pkt.transport_payload_mut().is_empty());
+        assert!(pkt.udp().is_none());
+        assert_eq!(pkt.verify_transport_checksum(), None);
+        assert!(!pkt.recompute_transport_checksum());
     }
 
     #[test]
