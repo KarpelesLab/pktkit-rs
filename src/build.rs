@@ -6,7 +6,13 @@
 //! filled in, so tests and protocol code do not have to assemble headers by
 //! hand.
 //!
-//! Everything returns an owned `Vec<u8>`; borrow it as a typed view to inspect
+//! For variable input, use the `try_build_*` constructors. They return
+//! [`InvalidInput`](std::io::ErrorKind::InvalidInput) for a payload that will
+//! not fit the specified IP version or for mismatched address families.
+//! Limits assume a fixed IP header without options or extension headers.
+//! IPv6 jumbograms are not supported.
+//!
+//! Each packet is an owned `Vec<u8>`. Borrow it as a typed view to inspect
 //! it. Layers compose outward — build the transport PDU, then wrap it in an IP
 //! header, then in a frame:
 //!
@@ -29,7 +35,29 @@
 use crate::checksum::{checksum, transport_checksum};
 use crate::l4::TcpFlags;
 use crate::{EtherType, Frame, Protocol};
+use std::io::{Error, ErrorKind, Result};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn check_size(ipv4: bool, header: usize, payload: usize) -> Result<()> {
+    let max = u16::MAX as usize - if ipv4 { 20 } else { 0 };
+    if payload > max - header {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "payload exceeds IP packet size limit",
+        ));
+    }
+    Ok(())
+}
+
+fn check_transport(src: IpAddr, dst: IpAddr, header: usize, payload: usize) -> Result<()> {
+    if src.is_ipv4() != dst.is_ipv4() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "address families differ",
+        ));
+    }
+    check_size(src.is_ipv4(), header, payload)
+}
 
 /// Build an IPv4 packet around `payload`.
 ///
@@ -39,6 +67,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// on that field.
 ///
 /// [`Packet::set_ipv4_id`]: crate::Packet::set_ipv4_id
+///
+/// # Panics
+///
+/// Panics if the payload exceeds 65,515 bytes.
+/// Use [`try_build_ipv4`] for fallible construction.
+#[track_caller]
 pub fn build_ipv4(
     src: Ipv4Addr,
     dst: Ipv4Addr,
@@ -46,11 +80,24 @@ pub fn build_ipv4(
     ttl: u8,
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_ipv4(src, dst, proto, ttl, payload).expect("invalid IPv4 packet")
+}
+
+/// Like [`build_ipv4`], returning [`ErrorKind::InvalidInput`] if
+/// the payload exceeds 65,515 bytes.
+pub fn try_build_ipv4(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: Protocol,
+    ttl: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_size(true, 0, payload.len())?;
     let total = 20 + payload.len();
     let mut v = Vec::with_capacity(total);
     v.push(0x45); // version 4, IHL 5
     v.push(0); // DSCP / ECN
-    v.extend_from_slice(&(total.min(u16::MAX as usize) as u16).to_be_bytes());
+    v.extend_from_slice(&(total as u16).to_be_bytes());
     v.extend_from_slice(&[0, 0]); // identification
     v.extend_from_slice(&[0, 0]); // flags / fragment offset
     v.push(ttl);
@@ -61,13 +108,19 @@ pub fn build_ipv4(
     let sum = checksum(&v[..20]);
     v[10..12].copy_from_slice(&sum.to_be_bytes());
     v.extend_from_slice(payload);
-    v
+    Ok(v)
 }
 
 /// Build an IPv6 packet around `payload`.
 ///
 /// `next_header` names whatever `payload` starts with — a transport protocol,
 /// or the first extension header if you are assembling a chain yourself.
+///
+/// # Panics
+///
+/// Panics if the payload exceeds 65,535 bytes.
+/// Use [`try_build_ipv6`] for fallible construction.
+#[track_caller]
 pub fn build_ipv6(
     src: Ipv6Addr,
     dst: Ipv6Addr,
@@ -75,19 +128,33 @@ pub fn build_ipv6(
     hop_limit: u8,
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_ipv6(src, dst, next_header, hop_limit, payload).expect("invalid IPv6 packet")
+}
+
+/// Like [`build_ipv6`], returning [`ErrorKind::InvalidInput`] if
+/// the payload exceeds 65,535 bytes.
+pub fn try_build_ipv6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    next_header: Protocol,
+    hop_limit: u8,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_size(false, 0, payload.len())?;
     let mut v = Vec::with_capacity(40 + payload.len());
     v.extend_from_slice(&[0x60, 0, 0, 0]); // version 6, no traffic class or flow label
-    v.extend_from_slice(&(payload.len().min(u16::MAX as usize) as u16).to_be_bytes());
+    v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
     v.push(next_header.as_u8());
     v.push(hop_limit);
     v.extend_from_slice(&src.octets());
     v.extend_from_slice(&dst.octets());
     v.extend_from_slice(payload);
-    v
+    Ok(v)
 }
 
 /// Build an IP packet of whichever version the addresses are, or `None` if the
-/// two addresses are from different families.
+/// two addresses are from different families or the payload exceeds 65,515
+/// bytes for IPv4 or 65,535 bytes for IPv6.
 pub fn build_ip(
     src: IpAddr,
     dst: IpAddr,
@@ -96,8 +163,8 @@ pub fn build_ip(
     payload: &[u8],
 ) -> Option<Vec<u8>> {
     match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => Some(build_ipv4(s, d, proto, hop_limit, payload)),
-        (IpAddr::V6(s), IpAddr::V6(d)) => Some(build_ipv6(s, d, proto, hop_limit, payload)),
+        (IpAddr::V4(s), IpAddr::V4(d)) => try_build_ipv4(s, d, proto, hop_limit, payload).ok(),
+        (IpAddr::V6(s), IpAddr::V6(d)) => try_build_ipv6(s, d, proto, hop_limit, payload).ok(),
         _ => None,
     }
 }
@@ -108,6 +175,13 @@ pub fn build_ip(
 /// The addresses are needed only for the checksum; they are not part of the
 /// returned bytes. Wrap the result with [`build_ipv4`] or [`build_ipv6`] using
 /// the same pair.
+///
+/// # Panics
+///
+/// Panics if the addresses have different families or the payload exceeds
+/// 65,507 bytes for IPv4 or 65,527 bytes for IPv6.
+/// Use [`try_build_udp`] for fallible construction.
+#[track_caller]
 pub fn build_udp(
     src: IpAddr,
     dst: IpAddr,
@@ -115,11 +189,25 @@ pub fn build_udp(
     dst_port: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_udp(src, dst, src_port, dst_port, payload).expect("invalid UDP packet")
+}
+
+/// Like [`build_udp`], returning [`ErrorKind::InvalidInput`] if
+/// the addresses have different families or the payload exceeds
+/// 65,507 bytes for IPv4 or 65,527 bytes for IPv6.
+pub fn try_build_udp(
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_transport(src, dst, 8, payload.len())?;
     let len = 8 + payload.len();
     let mut v = Vec::with_capacity(len);
     v.extend_from_slice(&src_port.to_be_bytes());
     v.extend_from_slice(&dst_port.to_be_bytes());
-    v.extend_from_slice(&(len.min(u16::MAX as usize) as u16).to_be_bytes());
+    v.extend_from_slice(&(len as u16).to_be_bytes());
     v.extend_from_slice(&[0, 0]); // checksum placeholder
     v.extend_from_slice(payload);
     let sum = transport_checksum(Protocol::UDP, src, dst, &v);
@@ -127,13 +215,20 @@ pub fn build_udp(
     // zero means "no checksum" on the wire.
     let sum = if sum == 0 { 0xFFFF } else { sum };
     v[6..8].copy_from_slice(&sum.to_be_bytes());
-    v
+    Ok(v)
 }
 
 /// Build a TCP segment with its checksum computed.
 ///
 /// No options are emitted, so the data offset is 5 words. As with
 /// [`build_udp`], the addresses are used for the pseudo-header only.
+///
+/// # Panics
+///
+/// Panics if the addresses have different families or the payload exceeds
+/// 65,495 bytes for IPv4 or 65,515 bytes for IPv6.
+/// Use [`try_build_tcp`] for fallible construction.
+#[track_caller]
 #[allow(clippy::too_many_arguments)]
 pub fn build_tcp(
     src: IpAddr,
@@ -146,6 +241,28 @@ pub fn build_tcp(
     window: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_tcp(
+        src, dst, src_port, dst_port, seq, ack, flags, window, payload,
+    )
+    .expect("invalid TCP packet")
+}
+
+/// Like [`build_tcp`], returning [`ErrorKind::InvalidInput`] if
+/// the addresses have different families or the payload exceeds
+/// 65,495 bytes for IPv4 or 65,515 bytes for IPv6.
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_tcp(
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: TcpFlags,
+    window: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_transport(src, dst, 20, payload.len())?;
     let mut v = Vec::with_capacity(20 + payload.len());
     v.extend_from_slice(&src_port.to_be_bytes());
     v.extend_from_slice(&dst_port.to_be_bytes());
@@ -159,17 +276,35 @@ pub fn build_tcp(
     v.extend_from_slice(payload);
     let sum = transport_checksum(Protocol::TCP, src, dst, &v);
     v[16..18].copy_from_slice(&sum.to_be_bytes());
-    v
+    Ok(v)
 }
 
 /// Build an ICMPv4 message. The checksum covers the message only — ICMPv4 has
 /// no pseudo-header, so no addresses are needed.
+///
+/// # Panics
+///
+/// Panics if the payload exceeds 65,507 bytes.
+/// Use [`try_build_icmpv4`] for fallible construction.
+#[track_caller]
 pub fn build_icmpv4(
     message_type: u8,
     code: u8,
     rest_of_header: [u8; 4],
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_icmpv4(message_type, code, rest_of_header, payload).expect("invalid ICMPv4 packet")
+}
+
+/// Like [`build_icmpv4`], returning [`ErrorKind::InvalidInput`] if
+/// the payload exceeds 65,507 bytes.
+pub fn try_build_icmpv4(
+    message_type: u8,
+    code: u8,
+    rest_of_header: [u8; 4],
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_size(true, 8, payload.len())?;
     let mut v = Vec::with_capacity(8 + payload.len());
     v.push(message_type);
     v.push(code);
@@ -178,11 +313,17 @@ pub fn build_icmpv4(
     v.extend_from_slice(payload);
     let sum = checksum(&v);
     v[2..4].copy_from_slice(&sum.to_be_bytes());
-    v
+    Ok(v)
 }
 
 /// Build an ICMPv6 message. Unlike ICMPv4, the checksum covers an IPv6
 /// pseudo-header, so the addresses of the enclosing packet are required.
+///
+/// # Panics
+///
+/// Panics if the payload exceeds 65,527 bytes.
+/// Use [`try_build_icmpv6`] for fallible construction.
+#[track_caller]
 pub fn build_icmpv6(
     src: Ipv6Addr,
     dst: Ipv6Addr,
@@ -191,6 +332,21 @@ pub fn build_icmpv6(
     rest_of_header: [u8; 4],
     payload: &[u8],
 ) -> Vec<u8> {
+    try_build_icmpv6(src, dst, message_type, code, rest_of_header, payload)
+        .expect("invalid ICMPv6 packet")
+}
+
+/// Like [`build_icmpv6`], returning [`ErrorKind::InvalidInput`] if
+/// the payload exceeds 65,527 bytes.
+pub fn try_build_icmpv6(
+    src: Ipv6Addr,
+    dst: Ipv6Addr,
+    message_type: u8,
+    code: u8,
+    rest_of_header: [u8; 4],
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    check_size(false, 8, payload.len())?;
     let mut v = Vec::with_capacity(8 + payload.len());
     v.push(message_type);
     v.push(code);
@@ -199,7 +355,7 @@ pub fn build_icmpv6(
     v.extend_from_slice(payload);
     let sum = transport_checksum(Protocol::ICMPV6, src.into(), dst.into(), &v);
     v[2..4].copy_from_slice(&sum.to_be_bytes());
-    v
+    Ok(v)
 }
 
 /// Insert an 802.1Q VLAN tag into a frame, returning the tagged copy.
@@ -248,6 +404,61 @@ mod tests {
 
     fn v6_b() -> Ipv6Addr {
         "2001:db8::2".parse().unwrap()
+    }
+
+    #[test]
+    fn checked_builders_accept_exact_limits_and_reject_one_byte_over() {
+        let data = vec![0x55; 65_536];
+        for (src, dst, max) in [
+            (IpAddr::V4(V4_A), V4_B.into(), 65_515),
+            (IpAddr::V6(v6_a()), v6_b().into(), 65_535),
+        ] {
+            let wrap = |proto, body: &[u8]| build_ip(src, dst, proto, 64, body);
+            assert!(wrap(Protocol::UDP, &data[..max + 1]).is_none());
+            let udp = |n| try_build_udp(src, dst, 1, 2, &data[..n]);
+            let tcp = |n| try_build_tcp(src, dst, 1, 2, 0, 0, TcpFlags::ACK, 1, &data[..n]);
+            let icmp = |n| {
+                if src.is_ipv4() {
+                    try_build_icmpv4(8, 0, [0; 4], &data[..n])
+                } else {
+                    try_build_icmpv6(v6_a(), v6_b(), 128, 0, [0; 4], &data[..n])
+                }
+            };
+            let control = if src.is_ipv4() {
+                Protocol::ICMP
+            } else {
+                Protocol::ICMPV6
+            };
+            for (proto, body) in [
+                (Protocol::UDP, udp(max - 8).unwrap()),
+                (Protocol::TCP, tcp(max - 20).unwrap()),
+                (control, icmp(max - 8).unwrap()),
+            ] {
+                let bytes = wrap(proto, &body).unwrap();
+                let p = Packet::from_slice(&bytes);
+                assert_eq!(p.total_len(), bytes.len());
+                assert_eq!(p.transport_payload().len(), max);
+                assert_eq!(p.verify_transport_checksum(), Some(true));
+            }
+            for result in [udp(max - 7), tcp(max - 19), icmp(max - 7)] {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+            }
+        }
+        assert!(try_build_udp(V4_A.into(), v6_b().into(), 1, 2, &[]).is_err());
+        assert!(
+            try_build_tcp(
+                V4_A.into(),
+                v6_b().into(),
+                1,
+                2,
+                0,
+                0,
+                TcpFlags::ACK,
+                1,
+                &[]
+            )
+            .is_err()
+        );
     }
 
     #[test]
