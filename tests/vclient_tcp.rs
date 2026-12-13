@@ -4,9 +4,11 @@
 //! segments are wrapped back into IP and pushed into the client.
 #![cfg(feature = "vclient")]
 
+#[cfg(not(target_family = "wasm"))]
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_family = "wasm"))]
 use std::time::Duration;
 
 use pktkit::vtcp::Segment;
@@ -14,7 +16,9 @@ use pktkit::vtcp::{Conn, ConnConfig};
 use pktkit::{IpPrefix, L3Device, Packet, Protocol};
 
 const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+#[cfg(not(target_family = "wasm"))]
 const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+#[cfg(not(target_family = "wasm"))]
 const SERVER_PORT: u16 = 80;
 
 /// Wrap a marshaled TCP segment from `src` to `dst` in a minimal IPv4 packet,
@@ -39,6 +43,7 @@ fn wrap(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8]) -> Vec<u8> {
     ip
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn dial_handshake_and_bidirectional_data() {
     // Server-side vtcp connection in LISTEN-ish posture (Closed → accept_syn).
@@ -128,6 +133,7 @@ const PEER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
 const PEER_PORT: u16 = 50000;
 const LISTEN_PORT: u16 = 8080;
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn listen_accept_and_bidirectional_data() {
     // The vclient `Client` is the *server*: it listens. A remote `vtcp::Conn`
@@ -323,6 +329,7 @@ fn dropping_a_closed_listener_leaves_its_successor_alone() {
 
 /// Closing the client tears down everything it has open and wakes whoever
 /// is waiting on it; nothing new can be opened afterwards.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn close_wakes_waiters_and_refuses_new_work() {
     use std::sync::mpsc;
@@ -380,6 +387,7 @@ fn close_wakes_waiters_and_refuses_new_work() {
 
 /// A reset is not an end of stream: data that arrived is still read, and
 /// then the reset is reported.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn reset_reads_as_an_error_not_eof() {
     let client = client(2);
@@ -406,6 +414,7 @@ fn reset_reads_as_an_error_not_eof() {
 /// Route `client`'s packets to a raw `vtcp::Conn` server on
 /// `SERVER_IP:SERVER_PORT`, created on the first SYN. Once the handshake
 /// completes, `on_established` runs on the server and its segments are sent.
+#[cfg(not(target_family = "wasm"))]
 fn raw_server(
     client: &Arc<pktkit::vclient::Client>,
     on_established: impl Fn(&mut Conn) -> Vec<Vec<u8>> + Send + Sync + 'static,
@@ -454,6 +463,7 @@ fn raw_server(
 
 /// A server that answers the handshake, sends a little and closes at once:
 /// by the time the dialer looks, the connection is already in CLOSE-WAIT.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn dial_succeeds_when_the_server_closes_straight_away() {
     let client = client(2);
@@ -477,6 +487,7 @@ fn dial_succeeds_when_the_server_closes_straight_away() {
 /// long enough (60 s) that a client reusing its port will meet it. A SYN
 /// numbered beyond the old connection takes the 4-tuple over, as in Linux
 /// (RFC 6191), instead of being refused for a minute.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_new_syn_takes_over_a_4_tuple_in_time_wait() {
     let client = pktkit::vclient::Client::new(
@@ -537,6 +548,7 @@ fn a_new_syn_takes_over_a_4_tuple_in_time_wait() {
 /// After our own close a write can never go out: it fails at once with
 /// `BrokenPipe`, as on a socket shut down for writing, rather than waiting
 /// for a window no state past FIN-WAIT-1 will use.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn write_after_close_is_a_broken_pipe() {
     let client = client(2);
@@ -583,6 +595,7 @@ fn dropping_a_connection_with_unread_data_resets_it() {
 
 /// With `set_nodelay`, as on a `std::net::TcpStream`, a short write goes
 /// out at once even while the one before it is unacknowledged.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn nodelay_sends_short_writes_without_waiting_for_an_ack() {
     let client = client(2);
@@ -622,6 +635,7 @@ fn nodelay_sends_short_writes_without_waiting_for_an_ack() {
 /// handshakes that complete while its accept queue is full: as Linux does
 /// (`tcp_abort_on_overflow` = 0), it lets them wait, and each connection is
 /// accepted once there is room.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_full_accept_queue_does_not_reset_connections() {
     use std::io::Read;
@@ -674,17 +688,20 @@ fn a_full_accept_queue_does_not_reset_connections() {
 }
 
 /// Records the TCP data segments (SEQ, length) a client sends.
+#[cfg(not(target_family = "wasm"))]
 struct Sniff {
     dev: Arc<pktkit::vclient::Client>,
     log: Arc<Mutex<Vec<(u32, usize)>>>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl std::fmt::Debug for Sniff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Sniff")
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl L3Device for Sniff {
     fn set_handler(&self, h: pktkit::L3Handler) {
         let log = self.log.clone();
@@ -716,6 +733,7 @@ impl L3Device for Sniff {
 /// sender's burst has gone out. The segments that ACK releases must still
 /// go out after that burst, not ahead of it: out of order, every burst
 /// looks like loss, and throughput collapses to a few Mbit/s of RTOs.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn bulk_transfer_over_a_synchronous_hub_stays_in_order() {
     use std::io::Read;
@@ -768,6 +786,7 @@ fn bulk_transfer_over_a_synchronous_hub_stays_in_order() {
 /// most `mtu` bytes: anything larger is dropped and answered with an ICMP
 /// Packet Too Big (or Fragmentation Needed) from `router`. Returns the
 /// count of those sent, and the largest packet that got through.
+#[cfg(not(target_family = "wasm"))]
 fn narrow_link(
     a: &Arc<pktkit::vclient::Client>,
     b: &Arc<pktkit::vclient::Client>,
@@ -805,6 +824,7 @@ fn narrow_link(
 /// is larger and says so, both directions of an IPv6 bulk transfer shrink
 /// their segments to fit and complete, where they used to stall on
 /// full-size segments that could never get through.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn ipv6_bulk_transfer_discovers_the_path_mtu() {
     use std::io::Read;
@@ -844,6 +864,7 @@ fn ipv6_bulk_transfer_discovers_the_path_mtu() {
 
 /// A client configured for a narrower link never sends past it, and
 /// tells the peer, through its MSS, not to either.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_configured_mtu_bounds_both_directions() {
     use std::io::Read;
@@ -879,6 +900,7 @@ fn a_configured_mtu_bounds_both_directions() {
 /// Wire `a` and `b` back to back, noting the payload of every SYN `a`
 /// sends, and silently dropping packets larger than `black_hole` bytes
 /// (zero for none), as a path whose ICMP messages are filtered does.
+#[cfg(not(target_family = "wasm"))]
 fn sniffed_link(
     a: &Arc<pktkit::vclient::Client>,
     b: &Arc<pktkit::vclient::Client>,
@@ -911,6 +933,7 @@ fn sniffed_link(
 /// before the handshake completes. Without it, or with the server not
 /// taking it, the request goes after the handshake, as a plain dial and
 /// write would send it.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn fast_open_puts_the_request_in_the_syn() {
     use pktkit::vtcp::Tuning;
@@ -960,6 +983,7 @@ fn fast_open_puts_the_request_in_the_syn() {
 /// PLPMTUD, on by default once a black hole shows: across a link that
 /// silently drops what is larger than 1400 bytes, with no ICMP message to
 /// say so, a bulk transfer each way still completes, in segments that fit.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_black_hole_is_found_without_icmp() {
     use std::io::Read;

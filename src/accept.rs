@@ -336,7 +336,7 @@ mod errno {
     )))]
     pub(super) const TRANSIENT: &[i32] = &[24, 23, 55, 50, 51, 64, 65];
     /// EPROTO, where there is one, is last.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_family = "wasm")))]
     pub(super) const NETWORK: (i32, i32, Option<i32>) = (51, 65, {
         match TRANSIENT.len() {
             8 => Some(TRANSIENT[7]),

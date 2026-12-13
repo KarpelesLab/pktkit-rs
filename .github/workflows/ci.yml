@@ -148,6 +148,8 @@ jobs:
       # (preinstalled on the runner) with the host driving every timer.
       - name: Build (all features)
         run: cargo build --target ${{ matrix.target }} --features full
+      - name: Check portable tests, examples and benchmarks
+        run: cargo check --target ${{ matrix.target }} --features full --all-targets
       - name: Check links to target-specific APIs
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -255,7 +257,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Timings from a shared runner are not worth recording, but a benchmark
       # that no longer compiles or panics is.
-      - run: cargo bench
+      - run: cargo bench --bench hot_path
+      - run: cargo bench --features vclient,nat,wg --bench stack --bench allocations
 
   fuzz:
     name: Fuzz targets build

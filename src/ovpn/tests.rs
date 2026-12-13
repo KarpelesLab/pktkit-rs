@@ -249,6 +249,7 @@ impl TestClient {
     /// Process a datagram from the server, returning the control-channel
     /// plaintext it completed (data-channel packets are ignored) and the
     /// datagrams to send back.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn handle_any(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
         if Opcode::from_byte(data[0]).0 == Opcode::DATA_V1 {
             return Vec::new();
@@ -271,6 +272,7 @@ impl TestClient {
 
     /// Whether a control datagram from the server belongs to this client's
     /// session, for tests running several clients over one socket.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn owns(&self, data: &[u8]) -> bool {
         let Ok(p) = ControlPacket::parse(data) else {
             return false;
@@ -291,6 +293,7 @@ impl TestClient {
 /// Drive `client` through hard reset, TLS handshake and key exchange over a
 /// real transport, returning the keys it encrypts with (which also decrypt
 /// what the server sends) and any data-channel packets that arrived.
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn connect_via(
     client: &mut TestClient,
     send: &mut dyn FnMut(&[u8]),

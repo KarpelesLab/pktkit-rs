@@ -4,7 +4,7 @@
 //! as IPv6 packets, and route the stack's emitted packets back into the client.
 //! `Listener6::accept()` should yield a `slirp::TcpStream`, after which we
 //! exchange data in both directions. This mirrors `tests/slirp_accept.rs`.
-#![cfg(feature = "slirp")]
+#![cfg(all(feature = "slirp", not(target_family = "wasm")))]
 
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};

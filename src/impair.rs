@@ -989,6 +989,7 @@ mod tests {
         assert_eq!(link.queued(), 0);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn delay_defers_delivery() {
         let (wire, link) = wrap(Impairment {
@@ -1018,6 +1019,7 @@ mod tests {
     // threads late by more than any bound worth asserting. Run it by hand
     // (`cargo test -- --ignored`) on an idle host; the slicing it relies
     // on is checked without a clock in `time::tests`.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     #[ignore = "wall-clock timing; run by hand on an idle machine"]
     fn delay_is_kept_to_well_under_a_millisecond_or_two() {
@@ -1041,6 +1043,7 @@ mod tests {
         assert!(late[4] < Duration::from_millis(3), "late by {late:?}");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn poll_reports_the_next_deadline_and_releases_due_messages() {
         let (wire, link) = wrap(Impairment {
@@ -1075,6 +1078,7 @@ mod tests {
         assert_eq!(s.tx_dropped, 10);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn loss_is_reproducible_for_a_given_seed() {
         let run = || {
@@ -1150,6 +1154,7 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), 11);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn duplication_delivers_twice() {
         let (wire, link) = wrap(Impairment {
@@ -1166,6 +1171,7 @@ mod tests {
         assert_eq!(sent[0], sent[1]);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn corruption_flips_exactly_one_bit() {
         let (wire, link) = wrap(Impairment {
@@ -1187,6 +1193,7 @@ mod tests {
         assert_eq!(differing, 1, "exactly one bit should differ");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn rate_limit_serializes_a_burst() {
         // 64 kbit/s: a 54-byte frame takes ~6.75 ms to clock out.
@@ -1257,6 +1264,7 @@ mod tests {
 
     /// A slot is given back when its message leaves, not only when the link
     /// is closed.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_released_message_frees_its_directions_slot() {
         let (wire, link) = wrap(
@@ -1290,6 +1298,7 @@ mod tests {
         assert_eq!(link.queued(), 3);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn an_unrepresentable_delay_drops_instead_of_panicking() {
         let (wire, link) = wrap(Impairment::default().delay(Duration::MAX).seed(1));
@@ -1308,6 +1317,7 @@ mod tests {
         assert!(link.wait_idle(Duration::MAX));
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn polling_alongside_the_release_thread_keeps_order() {
         // A slow far side keeps the release thread inside a batch while the
@@ -1345,6 +1355,7 @@ mod tests {
         assert_eq!(got, (0..N).collect::<Vec<_>>());
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn ordering_is_preserved_without_jitter() {
         let (wire, link) = wrap(Impairment {
@@ -1363,6 +1374,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn worker_stops_when_the_link_is_dropped() {
         let before = std::thread::available_parallelism().is_ok();
@@ -1377,6 +1389,7 @@ mod tests {
         drop(link);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn the_release_thread_does_not_join_itself() {
         // What the release thread does when it turns out to hold the
@@ -1439,6 +1452,7 @@ mod tests {
         assert!(done_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn poll_does_not_wait_for_the_release_thread_to_finish_delivering() {
         // The far side wants a lock the application holds while it polls --
@@ -1488,7 +1502,9 @@ mod tests {
     }
 
     /// Panics on a frame tagged 0xAA; records the rest.
+    #[cfg(not(target_family = "wasm"))]
     struct Fussy(Mutex<Vec<u8>>);
+    #[cfg(not(target_family = "wasm"))]
     impl L2Device for Fussy {
         fn set_handler(&self, _h: L2Handler) {}
         fn send(&self, f: &Frame) -> Result<()> {
@@ -1505,6 +1521,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn a_panicking_handler_does_not_stop_the_release_thread() {
         let wire = Arc::new(Fussy(Mutex::new(Vec::new())));
@@ -1524,6 +1541,7 @@ mod tests {
         assert_eq!(*wire.0.lock().unwrap(), vec![1, 2]);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wait_idle_waits_for_the_delivery_in_progress() {
         struct Slow(Mutex<usize>);
@@ -1576,6 +1594,7 @@ mod tests {
         assert_eq!(wire.count(), 0, "delivered on a closed link");
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn turning_impairment_off_does_not_reorder_what_is_queued() {
         let (wire, link) = wrap(Impairment::default().delay(Duration::from_millis(50)));
@@ -1591,6 +1610,7 @@ mod tests {
         assert_eq!(wire.count(), 3);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn wait_idle_from_a_handler_does_not_wait_out_the_timeout() {
         let (wire, link) = wrap(Impairment::default().delay(Duration::from_millis(1)));
@@ -1613,6 +1633,7 @@ mod tests {
 
     /// An IPv4 packet with ECN field `ecn` and a valid header checksum,
     /// in a frame.
+    #[cfg(not(target_family = "wasm"))]
     fn v4_frame(ecn: u8, tag: u8) -> Vec<u8> {
         let mut ip = vec![0u8; 40];
         ip[0] = 0x45;
@@ -1626,12 +1647,14 @@ mod tests {
         build_frame(MacAddr::broadcast(), MacAddr::zero(), EtherType::IPV4, &ip)
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn ecn_of(f: &[u8]) -> u8 {
         crate::packet::ip_ecn(&f[14..])
     }
 
     /// Marking at random touches only ECN-capable packets, and keeps the
     /// IPv4 checksum right.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn ecn_mark_sets_ce_on_ect_only() {
         let (wire, link) = wrap(Impairment::default().ecn_mark(1.0).seed(3));
@@ -1653,6 +1676,7 @@ mod tests {
 
     /// The step AQM marks what queues past its threshold on a
     /// rate-limited link, not what goes straight out.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn ecn_threshold_marks_what_queues() {
         // 54-byte frames at 432 kbit/s: a millisecond each.

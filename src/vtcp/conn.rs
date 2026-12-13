@@ -3189,7 +3189,7 @@ impl Conn {
         self.budget_share = Some(share);
     }
 
-    #[cfg(all(test, feature = "slirp"))]
+    #[cfg(all(test, feature = "slirp", not(target_family = "wasm")))]
     pub(crate) fn budget_share(&self) -> Option<&Arc<Budget>> {
         self.budget_share.as_ref()
     }

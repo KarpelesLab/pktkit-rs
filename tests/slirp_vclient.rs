@@ -1,7 +1,7 @@
 //! End-to-end: a `vclient::Client` inside the virtual network, wired to a
 //! `slirp::Stack` with `connect_l3`, talks through it to listeners of the
 //! stack and to real sockets on the host.
-#![cfg(all(feature = "slirp", feature = "vclient"))]
+#![cfg(all(feature = "slirp", feature = "vclient", not(target_family = "wasm")))]
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

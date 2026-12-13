@@ -4,7 +4,7 @@
 //! stack as IPv4 packets, and route the stack's emitted packets back into the
 //! client. `Listener::accept()` should yield a `slirp::TcpStream`, after which
 //! we exchange data in both directions.
-#![cfg(feature = "slirp")]
+#![cfg(all(feature = "slirp", not(target_family = "wasm")))]
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};

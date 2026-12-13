@@ -2872,6 +2872,7 @@ mod tests {
 
     /// A timeout too long for an `Instant` to reach means no deadline; it
     /// must not panic computing one.
+    #[cfg(not(target_family = "wasm"))]
     #[test]
     fn huge_timeouts_mean_no_deadline() {
         let (stack, _out) = capturing_stack();

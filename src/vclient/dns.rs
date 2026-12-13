@@ -621,7 +621,7 @@ impl Resolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn encode_name_basic() {
@@ -696,7 +696,7 @@ mod tests {
 
     /// Append a resource record owned by `owner` (wire form, pointers
     /// allowed) to `msg` and count it as an answer.
-    fn push_rr(msg: &mut Vec<u8>, owner: &[u8], rtype: u16, class: u16, rdata: &[u8]) {
+    pub(super) fn push_rr(msg: &mut Vec<u8>, owner: &[u8], rtype: u16, class: u16, rdata: &[u8]) {
         msg.extend_from_slice(owner);
         msg.extend_from_slice(&rtype.to_be_bytes());
         msg.extend_from_slice(&class.to_be_bytes());
@@ -708,7 +708,7 @@ mod tests {
     }
 
     /// `query` turned into a response with no answers yet.
-    fn response_to(query: &[u8]) -> Vec<u8> {
+    pub(super) fn response_to(query: &[u8]) -> Vec<u8> {
         let mut r = query.to_vec();
         r[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         r
@@ -844,6 +844,13 @@ mod tests {
         r[2] = 0x81;
         assert!(wire::parse_response(&r, &q).is_err());
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod resolver_tests {
+    use super::tests::{push_rr, response_to};
+    use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn resolve_ip_literal_is_passthrough() {
