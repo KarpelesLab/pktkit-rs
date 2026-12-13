@@ -71,6 +71,8 @@ impl Writer {
 pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
     now: Instant,
+    // A driver's pending Fast Open handshakes share its admission limit.
+    pub(crate) fast_open_gate: Option<&'a std::sync::Arc<super::fastopen::Gate>>,
 }
 
 impl<'a> Reader<'a> {
@@ -82,6 +84,7 @@ impl<'a> Reader<'a> {
         let mut r = Self {
             bytes: &data[4..],
             now,
+            fast_open_gate: None,
         };
         if r.get::<u16>()? != VERSION {
             return Err(io::Error::new(

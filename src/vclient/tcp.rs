@@ -1271,11 +1271,17 @@ impl TcpStack {
         // Existing connection (dialed or previously accepted)? One in
         // TIME-WAIT gives way to a new connection's SYN on its 4-tuple.
         let mut existing = self.conns.lock().unwrap().get(&key).cloned();
-        if let Some(st) = existing.as_ref()
-            && st.conn.lock().unwrap().accepts_new_syn(&seg)
-        {
-            self.forget(st);
-            existing = None;
+        if let Some(st) = existing.as_ref() {
+            let mut conn = st.conn.lock().unwrap();
+            if conn.accepts_new_syn(&seg) {
+                // A handle can outlive this table entry. Finish TIME-WAIT
+                // silently, preserving unread bytes without letting a later
+                // checkpoint reclaim the tuple from its new owner.
+                let _ = conn.abort();
+                drop(conn);
+                self.forget(st);
+                existing = None;
+            }
         }
         if let Some(state) = existing {
             let wake;
@@ -2509,6 +2515,52 @@ mod tests {
             held.push((c.peer_addr().port(), n));
         }
         assert_eq!(held, [(20000, len), (20001, 0)]);
+    }
+
+    #[test]
+    fn snapshot_reused_tuple_belongs_only_to_the_new_connection() {
+        let (stack, out) = capturing_stack();
+        let listener = stack.listen(own(US), 80).unwrap();
+        listener.set_nonblocking(true);
+        let feed = |seg: Segment| {
+            stack.handle_inbound(Packet::from_slice(&inbound(seg)), IpAddr::V4(US));
+        };
+        let open = |seq| {
+            feed(Segment {
+                seq,
+                ..syn_from(4001)
+            });
+            let ack = last_sent(&out).seq.wrapping_add(1);
+            feed(Segment {
+                seq: seq + 1,
+                ack,
+                flags: flags::ACK,
+                ..syn_from(4001)
+            });
+            (listener.accept().unwrap(), ack)
+        };
+        let (first, ack) = open(1);
+        first.close().unwrap();
+        feed(Segment {
+            seq: 2,
+            ack: ack.wrapping_add(1),
+            flags: flags::ACK | flags::FIN,
+            payload: b"old".to_vec(),
+            ..syn_from(4001)
+        });
+        assert_eq!(first.info().state, State::TimeWait);
+        let (second, _) = open(1000);
+        assert_eq!(first.info().state, State::Closed);
+        let dest = crate::vclient::Client::new(
+            crate::vclient::ClientConfig::default().prefix(IpPrefix::new(US.into(), 24)),
+        );
+        let live = dest.restore_tcp(&second.snapshot().unwrap()).unwrap();
+        let retired = dest.restore_tcp(&first.snapshot().unwrap()).unwrap();
+        assert_eq!(live.info().state, State::Established);
+        let mut buf = [0; 3];
+        assert_eq!(retired.read(&mut buf).unwrap(), 3);
+        assert_eq!(&buf, b"old");
+        assert_eq!(retired.read(&mut buf).unwrap(), 0);
     }
 
     /// Past [`MAX_TIME_WAIT`], the connections longest in TIME-WAIT are

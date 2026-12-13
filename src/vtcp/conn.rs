@@ -5821,6 +5821,40 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_preserves_zero_window_and_queued_window_updates() {
+        freeze();
+        let (mut tx, mut rx) = established(40175);
+        let (_, mut packets) = tx.write(&[8; 4096]);
+        while !packets.is_empty() {
+            let replies = deliver(&mut rx, &packets);
+            packets = deliver(&mut tx, &replies);
+        }
+        assert_eq!(tx.snd_wnd, 0);
+        let (n, blocked) = tx.write(b"next");
+        assert_eq!(n, 4);
+        assert!(blocked.is_empty());
+        let deadline = tx.persist_deadline.unwrap();
+        let mut buf = [0; 2048];
+        assert_eq!(rx.read(&mut buf), buf.len());
+        // The update is now in Conn::outgoing, still owed to the driver.
+        let (a, b) = (tx.snapshot(), rx.snapshot());
+        let pause = Duration::from_secs(86400);
+        advance(pause);
+        let mut tx = Conn::restore(&a).unwrap();
+        let mut rx = Conn::restore(&b).unwrap();
+        assert_eq!(tx.persist_deadline, Some(deadline + pause));
+        let update = rx.take_outgoing();
+        assert_eq!(update.len(), 1);
+        let sent = deliver(&mut tx, &update);
+        assert_eq!(parse(&sent[0]).payload, b"next");
+        deliver(&mut rx, &sent);
+        assert_eq!(rx.read(&mut buf), buf.len());
+        assert_eq!(buf, [8; 2048]);
+        assert_eq!(rx.read(&mut buf), 4);
+        assert_eq!(&buf[..4], b"next");
+    }
+
+    #[test]
     fn snapshot_rejects_damage_and_restores_buffer_charges() {
         let (mut a, _) = tuned_pair(40174, tuned, 1 << 20);
         a.grow_recv(512 * 1024);

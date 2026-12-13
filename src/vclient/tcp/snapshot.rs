@@ -66,6 +66,7 @@ impl Client {
     /// socket handles on the host and packets on the link are outside this image.
     pub fn restore_tcp(&self, image: &[u8]) -> io::Result<TcpConn> {
         let mut r = Reader::new(MAGIC, image, Instant::now())?;
+        r.fast_open_gate = Some(&self.tcp.fast_open_gate);
         let conn = Conn::load_from(&mut r)?;
         let local = conn.local_addr().ok_or_else(invalid)?;
         let remote = conn.remote_addr().ok_or_else(invalid)?;
@@ -251,6 +252,92 @@ mod tests {
             a.close_silently().unwrap();
             b.close_silently().unwrap();
         }
+    }
+
+    #[test]
+    fn snapshot_reacquires_the_destination_fast_open_slot() {
+        use crate::vtcp::{Segment, Tuning, fastopen, flags};
+
+        let cfg = ClientConfig::default()
+            .prefix("10.0.0.1/24".parse().unwrap())
+            .tcp(Tuning::default().fast_open(true));
+        let a = Client::new(cfg.clone());
+        let listener = a.listen_tcp(80).unwrap();
+        listener.set_nonblocking(true);
+        let src = "10.0.0.2".parse().unwrap();
+        let dst = a.addr().addr();
+        let cookie = fastopen::cookie(0, dst, src);
+        let syn = Segment {
+            src_port: 1234,
+            dst_port: 80,
+            flags: flags::SYN,
+            seq: 123,
+            window: 65535,
+            options: vec![fastopen::option(&cookie)],
+            payload: b"early".to_vec(),
+            ..Default::default()
+        };
+        let pkt = super::super::wrap_segment(src, dst, &syn.marshal(), false);
+        a.send(crate::Packet::from_slice(&pkt)).unwrap();
+        let early = listener.accept().unwrap();
+        assert_eq!(a.tcp.fast_open_gate.pending(), 1);
+        let image = save(&a, &early);
+        assert_eq!(a.tcp.fast_open_gate.pending(), 0);
+        let b = Client::new(cfg);
+        let held: Vec<_> = (0..fastopen::MAX_PENDING)
+            .map(|_| b.tcp.fast_open_gate.take().unwrap())
+            .collect();
+        assert_eq!(
+            b.restore_tcp(&image).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(held);
+        let stream = b.restore_tcp(&image).unwrap();
+        assert_eq!(b.tcp.fast_open_gate.pending(), 1);
+        assert_eq!(stream.info().state, crate::vtcp::State::SynReceived);
+        let mut buf = [0; 5];
+        assert_eq!(stream.read(&mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"early");
+        b.close_silently().unwrap();
+        assert_eq!(b.tcp.fast_open_gate.pending(), 0);
+    }
+
+    #[test]
+    fn snapshot_waits_for_outbound_delivery_and_preserves_a_reset_after_data() {
+        let (a, b) = (client("10.0.0.1"), client("10.0.0.2"));
+        wire(&a, &b);
+        wire(&b, &a);
+        let listener = b.listen_tcp(8080).unwrap();
+        listener.set_nonblocking(true);
+        let tx = Arc::new(
+            a.dial_tcp_nonblocking("10.0.0.2:8080".parse().unwrap())
+                .unwrap(),
+        );
+        let rx = listener.accept().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let weak = Arc::downgrade(&tx);
+        let dest = Arc::downgrade(&b);
+        a.set_handler(Arc::new(move |pkt| {
+            let s = weak.upgrade().unwrap();
+            let result = s.snapshot().map_err(|e| e.kind());
+            send.send(result).unwrap();
+            dest.upgrade().unwrap().send(pkt)
+        }));
+        tx.write(b"received before reset").unwrap();
+        assert_eq!(recv.try_recv().unwrap(), Err(ErrorKind::WouldBlock));
+        assert!(tx.snapshot().is_ok());
+        a.close().unwrap();
+        let img = rx.snapshot().unwrap();
+        let dest = client("10.0.0.2");
+        let rx = dest.restore_tcp(&img).unwrap();
+        assert!(dest.tcp.conns.lock().unwrap().is_empty());
+        let mut buf = [0; 32];
+        let n = rx.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"received before reset");
+        assert_eq!(
+            rx.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::ConnectionReset
+        );
     }
 
     #[test]

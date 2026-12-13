@@ -32,8 +32,16 @@ fn main() -> io::Result<()> {
     drop(source);
 
     let destination = Client::new(cfg);
-    let restored = destination.restore_tcp(&image)?;
-    connect_l3(destination.clone(), peer);
+    let restored = loop {
+        match destination.with_tcp_timers_paused(|| {
+            let restored = destination.restore_tcp(&image)?;
+            connect_l3(destination.clone(), peer.clone());
+            Ok(restored)
+        }) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+            result => break result?,
+        }
+    };
     assert_eq!(restored.local_addr(), other.peer_addr());
     let mut buf = [0; 6];
     assert_eq!(restored.read(&mut buf)?, 6);

@@ -202,8 +202,9 @@ pub(crate) struct FastOpen {
 // Fast Open handshake must acquire a real slot on this host before resuming.
 impl super::snapshot::Wire for Slot {
     fn encode(&self, _: &mut super::snapshot::Writer) {}
-    fn decode(_: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
-        Gate::global().take().ok_or_else(|| {
+    fn decode(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        let gate = r.fast_open_gate.cloned().unwrap_or_else(Gate::global);
+        gate.take().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "TCP Fast Open backlog is full",
