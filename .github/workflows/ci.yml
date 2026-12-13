@@ -33,6 +33,8 @@ jobs:
         run: cargo build --verbose
       - name: Test (all features — lib, integration, and doc tests)
         run: cargo test --all-features --verbose
+      - name: Resume an established TCP connection on a fresh client
+        run: cargo run --features vclient --example tcp_snapshot
 
   robustness:
     name: Randomized robustness sweep
@@ -105,9 +107,10 @@ jobs:
       # who enabled one feature, so check a few subsets too.
       - name: Docs for feature subsets
         run: |
-          for f in "" "pcap" "impair" "afpacket" "vtcp" "nat" "l2adapter dhcp"; do
+          for f in "" l2adapter dhcp "l2adapter dhcp" pcap impair qemu tuntap afpacket xdp afxdp vtcp nat slirp vclient https wg ovpn; do
             echo "--- features: ${f:-default} ---"
-            cargo doc --no-deps ${f:+--features "$f"}
+            cargo check --all-targets --features "$f"
+            cargo doc --no-deps --features "$f"
           done
 
   msrv:
@@ -145,6 +148,10 @@ jobs:
       # (preinstalled on the runner) with the host driving every timer.
       - name: Build (all features)
         run: cargo build --target ${{ matrix.target }} --features full
+      - name: Check links to target-specific APIs
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --target ${{ matrix.target }} --features full --no-deps
       - name: Smoke test under Node
         run: |
           cargo build --release --manifest-path tests/wasm/Cargo.toml --target ${{ matrix.target }}
@@ -188,6 +195,8 @@ jobs:
           mount | grep -E ' type bpf ' || sudo mount -t bpf bpf /sys/fs/bpf
       - name: Verifier and map layout (lib)
         run: cargo test --features afxdp --lib xdp::kernel_tests -- --ignored --test-threads=1
+      - name: AF_PACKET on loopback
+        run: cargo test --features afpacket --test afpacket_loopback -- --ignored --test-threads=1
       - name: Live captures on veth
         run: cargo test --features afxdp --test xdp_kernel -- --ignored --test-threads=1
 
@@ -222,6 +231,7 @@ jobs:
       # `Tun::from_fd` is the only way into tuntap there. Checking a library
       # needs neither the NDK nor Xcode, so this runs on Linux.
       - run: cargo check --target ${{ matrix.target }} --features wg,tuntap --all-targets
+      - run: cargo check --target ${{ matrix.target }} --features full --all-targets
 
   windows:
     name: Build (Windows)
@@ -230,9 +240,11 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # tuntap and afpacket fall back to Unsupported stubs here; nothing may
-      # fail to compile.
       - run: cargo build --all-features
+      - run: cargo test --features tuntap --lib tuntap
+      - run: cargo doc --features full --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
 
   bench:
     name: Benchmarks build and run
@@ -274,6 +286,24 @@ jobs:
             echo "--- $t ---"
             cargo fuzz run "$t" -- -max_total_time=20 -print_final_stats=1
           done
+
+  vpn-interop:
+    name: VPN peer interoperability
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y openvpn
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache-dependency-path: interop/wireguard/go.sum
+      - name: WireGuard against wireguard-go
+        run: cargo test --manifest-path interop/Cargo.toml --features wireguard --test wireguard
+      - name: OpenVPN 2.6 client over UDP loopback
+        run: cargo test --features ovpn --lib openvpn_client_interop -- --ignored
 
   interop:
     name: Interop (vtcp against Linux in QEMU)
@@ -343,6 +373,18 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check exact dependency trees across all target platforms
+        run: |
+          # Compare depth and package names. An extra version, transitive
+          # dependency, build script dependency or dev dependency fails too.
+          pktkit_dependency_tree() {
+            cargo tree --target all --prefix depth --format '{p}' "$@" | awk '{print $1}' | sort
+          }
+          set -o pipefail
+          pktkit_dependency_tree > "$RUNNER_TEMP/default-tree"
+          pktkit_dependency_tree --all-features > "$RUNNER_TEMP/full-tree"
+          diff -u <(printf '%s\n' 0pktkit) "$RUNNER_TEMP/default-tree"
+          diff -u <(printf '%s\n' 0pktkit 1libc 1purecrypto) "$RUNNER_TEMP/full-tree"
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
       # The minimal, audited dependency list is a selling point of this crate,

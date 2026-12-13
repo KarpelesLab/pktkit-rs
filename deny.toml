@@ -2,8 +2,8 @@
 #
 # The crate's dependency policy is part of what it offers: std, `libc` for OS
 # FFI, and `purecrypto` for every piece of cryptography. That is the whole
-# tree -- two direct dependencies, no transitive ones. This file is where the
-# policy is enforced instead of just documented.
+# tree -- two direct dependencies, no transitive ones. CI checks the resolved
+# dependency tree in addition to these source, licence and advisory checks.
 
 [graph]
 all-features = true
@@ -11,13 +11,6 @@ all-features = true
 [advisories]
 # Any unpatched advisory in the tree fails the build.
 yanked = "deny"
-
-# No advisory exceptions. The five findings currently open all arrive through
-# `rustls-rustcrypto =0.0.2-alpha` (an outdated `rustls-webpki`, the `rsa`
-# Marvin timing sidechannel, and unmaintained `paste`), and the fix is to drop
-# that dependency rather than to annotate around it. This job stays red until
-# then, on purpose.
-
 
 [licenses]
 # Permissive licences only. Anything copyleft would change what a dependent
