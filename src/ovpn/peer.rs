@@ -153,11 +153,9 @@ pub struct PeerConfig {
     /// Networks behind the client (OpenVPN's `iroute`), whose hosts it may
     /// send for in tun mode as well as its own address. Empty by default.
     ///
-    /// This only widens what the `Adapter` accepts from
-    /// the client. Traffic *to* these networks reaches the client when the
-    /// connector sends it to the client's device: the device names one
-    /// address, so a connector that routes by device address, such as an
-    /// [`L3Hub`](crate::L3Hub), needs a route of its own for them.
+    /// In tun mode the `Adapter` also advertises these routes to an
+    /// [`L3Hub`](crate::L3Hub), so traffic to these networks goes to the
+    /// client. These prefixes are not pushed to the client.
     pub iroutes: Vec<crate::IpPrefix>,
 }
 

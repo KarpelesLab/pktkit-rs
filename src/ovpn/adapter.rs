@@ -501,6 +501,11 @@ impl L3Device for PeerL3Device {
         *self.addr.lock().unwrap()
     }
 
+    fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+        self.for_each_addr(f);
+        self.iroutes.iter().copied().for_each(f);
+    }
+
     fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
         *self.addr.lock().unwrap() = prefix;
         Ok(())
@@ -1161,6 +1166,10 @@ mod tests {
         })));
         let cfg = test_config().iroutes(vec![IpPrefix::new("192.168.5.0".parse().unwrap(), 24)]);
         adapter.on_connect(test_key(1), &cfg);
+        let dev = adapter.peers()[&test_key(1)].l3.clone().unwrap();
+        let mut routes = Vec::new();
+        dev.for_each_route(&mut |route| routes.push(route));
+        assert_eq!(routes, [dev.addr(), cfg.iroutes[0]]);
         for src in [[10, 8, 0, 2], [192, 168, 5, 77]] {
             adapter.deliver(test_key(1), 3, &packet_from(src));
         }

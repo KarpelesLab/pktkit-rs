@@ -8,9 +8,9 @@
 //!
 //! A peer given [allowed IPs](Adapter::set_allowed_ips) has only packets
 //! whose source lies in them delivered, the receive half of WireGuard's
-//! cryptokey routing (whitepaper §2), and its device reports the first of
-//! them as its address, so an [`L3Hub`](crate::L3Hub) routes that prefix to
-//! it. A peer given none takes any source and reports
+//! cryptokey routing (whitepaper §2). Its device reports the first as its
+//! address and advertises all of them to an [`L3Hub`](crate::L3Hub).
+//! A peer given none takes any source and reports
 //! [`AdapterConfig::addr`], unless
 //! [`require_allowed_ips`](AdapterConfig::require_allowed_ips) is set.
 
@@ -143,7 +143,7 @@ pub(crate) struct PeerL3Device {
     handler: Mutex<Option<L3Handler>>,
     addr: Mutex<IpPrefix>,
     /// The sources the peer may send from; `None` if it was given none.
-    allowed: RwLock<Option<Vec<IpPrefix>>>,
+    allowed: RwLock<Option<Arc<[IpPrefix]>>>,
     /// Whether a peer given no allowed IPs is refused everything.
     strict: bool,
     /// What the device reports while the peer has no allowed IPs.
@@ -189,16 +189,15 @@ impl PeerL3Device {
         dev
     }
 
-    /// Take `allowed` as the peer's allowed IPs, and report the first as the
-    /// device's address: the peer's own, conventionally, and so where a hub
-    /// should route to it. A device reports one prefix; the others still
-    /// pass the source check. With an empty list, the device owns nothing.
+    /// The first prefix supplies the device address. The entire list
+    /// controls both source filtering and routes advertised to a hub.
     fn set_allowed(&self, allowed: Option<Vec<IpPrefix>>) {
         let addr = match &allowed {
             Some(list) => list.first().copied().unwrap_or_default(),
             None => self.fallback_addr,
         };
-        *self.allowed.write().expect("allowed lock") = allowed;
+        let mut list = self.allowed.write().expect("allowed lock");
+        *list = allowed.map(Arc::from);
         *self.addr.lock().expect("addr lock") = addr;
     }
 
@@ -263,6 +262,21 @@ impl L3Device for PeerL3Device {
 
     fn addr(&self) -> IpPrefix {
         *self.addr.lock().expect("addr lock")
+    }
+
+    fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+        // A callback may change the list. Snapshot both fields together,
+        // then call without either lock held.
+        let (addr, allowed) = {
+            let list = self.allowed.read().expect("allowed lock");
+            (self.addr(), list.clone())
+        };
+        let routes = allowed.as_deref().unwrap_or_default();
+        if addr.is_valid() && !routes.contains(&addr) {
+            f(addr);
+        }
+        // Explicit default routes (/0) are valid even for 0.0.0.0 or ::.
+        routes.iter().copied().for_each(f);
     }
 
     fn set_addr(&self, p: IpPrefix) -> Result<()> {
@@ -479,9 +493,9 @@ impl Adapter {
     ///
     /// The peer's device reports the first prefix as its
     /// [`addr`](L3Device::addr), conventionally the peer's own /32 or /128,
-    /// so an [`L3Hub`](crate::L3Hub) routes it to this peer; the others
-    /// pass the source check but are not routed by it. An empty list lets
-    /// nothing through, and the device reports no address.
+    /// and advertises all prefixes (including explicit /0 routes) to an
+    /// [`L3Hub`](crate::L3Hub). An empty list lets nothing through and
+    /// clears the device's address and advertised routes.
     ///
     /// A peer never given any takes any source and its device reports
     /// [`AdapterConfig::addr`], unless
@@ -611,7 +625,7 @@ impl Adapter {
             // set_allowed_ips may have run since the device was made; it
             // writes under this lock, so it is seen now or finds the device.
             let allowed = self.allowed_ips(&key);
-            if *dev.allowed.read().expect("allowed lock") != allowed {
+            if dev.allowed.read().expect("allowed lock").as_deref() != allowed.as_deref() {
                 dev.set_allowed(allowed);
             }
             peers.insert(
@@ -1183,6 +1197,32 @@ mod tests {
         // Removing the peer forgets them.
         a.remove_peer(&p);
         assert_eq!(a.allowed_ips(&p), None);
+    }
+
+    #[test]
+    fn all_allowed_prefixes_are_routed_and_updates_are_live() {
+        let (a, devs, _) = capture_adapter(|c| c);
+        let p = NoisePublicKey([1; 32]);
+        a.add_peer(p);
+        a.on_peer_connected(p);
+        let dev = devs.lock().unwrap()[0].clone();
+        let routes = || {
+            let mut routes = Vec::new();
+            dev.for_each_route(&mut |prefix| routes.push(prefix));
+            routes
+        };
+        assert_eq!(routes(), prefixes(&["10.0.0.1/24"]));
+        let list = prefixes(&["10.0.0.2/32", "192.168.5.0/24", "0.0.0.0/0", "::/0"]);
+        a.set_allowed_ips(&p, list.clone());
+        assert_eq!(routes(), list);
+
+        let mut snapshot = Vec::new();
+        dev.for_each_route(&mut |prefix| {
+            snapshot.push(prefix);
+            a.set_allowed_ips(&p, Vec::new());
+        });
+        assert_eq!(snapshot, list);
+        assert!(routes().is_empty());
     }
 
     /// A peer's device counts what it hands its handler and what it
