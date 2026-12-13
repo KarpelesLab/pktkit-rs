@@ -596,6 +596,30 @@ let cfg = Config::new("eth0")
     .rx_cpus(vec![2, 3]);
 ```
 
+## Measuring performance
+
+Run the core microbenchmarks on a native build with `cargo bench --bench hot_path`.
+The optional stack benchmarks exercise the same in-memory workloads in two
+separate executables so counting allocations does not affect timings.
+
+```sh
+cargo bench --features vclient,nat,wg --bench stack
+cargo bench --features vclient,nat,wg --bench allocations
+```
+
+The stack suite measures exact and prefix routing, TCP snapshot and restore,
+idle timers, TCP request/reply, UDP send and receive, outbound NAT and an
+established WireGuard tunnel. TCP uses a synchronous link with pacing
+disabled and TCP_NODELAY enabled. Each exchange sends the listed number of
+bytes **in each direction** on one active connection. The other connections
+are idle. Rates count application payload bytes, or encoded image bytes
+for snapshots. These measurements exclude physical links and disk I/O.
+
+The allocation report counts requests on the calling thread after warmup.
+Bytes include the new size of each reallocation and do not measure peak or
+retained memory. Compare several runs on the same machine with the same
+compiler, features and CPU settings.
+
 ## Status
 
 The API is under active development.
