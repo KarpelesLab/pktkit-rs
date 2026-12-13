@@ -2295,3 +2295,93 @@ fn write_ctrl_string(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
     buf.push(0);
 }
+
+/// Real OpenVPN client, loopback only, using the null interface. Run with
+/// `cargo test --features ovpn --lib openvpn_client_interop -- --ignored`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the OpenVPN 2.6 executable and UDP loopback"]
+fn openvpn_client_interop() {
+    use std::io::Write;
+    use std::net::UdpSocket;
+    use std::process::{Command, Stdio};
+
+    struct Client(std::process::Child);
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let auth: OnAuth = Arc::new(|info| {
+        Ok(auth_hook()(info)?
+            .topology(super::Topology::Subnet)
+            .dns(vec!["10.8.0.1".parse().unwrap()])
+            .routes(vec!["192.168.10.0/24".parse().unwrap()]))
+    });
+    let mut server = Peer::new(server_config(), *b"SERVERID", auth)
+        .unwrap()
+        .with_timers(PeerTimers::default().keepalive_interval(Duration::from_secs(1)));
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
+    let mut client = Client(
+        Command::new("openvpn")
+            .args(["--config", "stdin"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    writeln!(
+        client.0.stdin.take().unwrap(),
+        "client
+dev null
+ifconfig-noexec
+route-noexec
+disable-dco
+nobind
+remote 127.0.0.1 {}
+auth SHA256
+data-ciphers CHACHA20-POLY1305
+tls-version-max 1.2
+verb 1
+auth-nocache
+verify-x509-name ovpn-test name
+<ca>
+{TEST_CERT}</ca>
+<auth-user-pass>
+test
+test
+</auth-user-pass>",
+        sock.local_addr().unwrap().port()
+    )
+    .unwrap();
+    let mut buf = [0; 65536];
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut success = false;
+    while Instant::now() < deadline && client.0.try_wait().unwrap().is_none() {
+        let Ok((len, src)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let packet = &buf[..len];
+        let out = match server.handle_packet(packet) {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("bad packet: {e}");
+                continue;
+            }
+        };
+        if out.close {
+            eprintln!("server closed: {:?}", out.error);
+            break;
+        }
+        for data in out.send {
+            sock.send_to(&data, src).unwrap();
+        }
+        if Opcode::from_byte(packet[0]).0 == Opcode::DATA_V2 {
+            success = out.authenticated;
+            break;
+        }
+    }
+    assert!(success, "no authenticated V2 data from OpenVPN");
+}

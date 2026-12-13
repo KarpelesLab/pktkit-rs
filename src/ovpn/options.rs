@@ -75,7 +75,7 @@ pub struct Options {
     pub version: u32,
     /// Rendered as `tls-server` rather than `tls-client`.
     pub is_server: bool,
-    /// `dev-type`: `"tun"` or `"tap"`.
+    /// `dev-type`: `"tun"`, `"tap"` or `"null"`.
     pub dev_type: String,
     /// `link-mtu`.
     pub link_mtu: u64,
@@ -152,7 +152,7 @@ impl Options {
             };
             match k {
                 "dev-type" => match v {
-                    "tun" | "tap" => o.dev_type = v.into(),
+                    "tun" | "tap" | "null" => o.dev_type = v.into(),
                     _ => return Err(format!("invalid dev-type {v:?}")),
                 },
                 "link-mtu" => o.link_mtu = v.parse().map_err(|e| format!("link-mtu: {e}"))?,

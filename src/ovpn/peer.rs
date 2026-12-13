@@ -85,7 +85,7 @@ pub struct AuthInfo {
     /// `IV_CIPHERS`, ...), for information: a client can claim anything.
     pub peer_info: HashMap<String, String>,
     /// The `dev-type` from the client's options string: `"tun"` or
-    /// `"tap"`.
+    /// `"tap"`, or `"null"` for a client without a tunnel interface.
     pub dev_type: String,
     /// The client's certificate chain, DER, leaf first, as the TLS
     /// handshake received and verified it against the TLS config's
