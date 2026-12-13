@@ -935,8 +935,12 @@ impl TcpStack {
     pub fn tick_all(&self) {
         // A handler may call tick again while packets are being emitted.
         // Neither that call nor a tick during a snapshot should block.
-        let Ok(_tick) = self.tick_lock.try_lock() else {
-            return;
+        let _tick = match self.tick_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            // The guard protects no data. A panic in caller code while
+            // saving a snapshot must not disable timers permanently.
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
         self.tick_at(Instant::now());
     }
