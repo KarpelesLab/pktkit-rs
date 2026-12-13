@@ -1490,7 +1490,14 @@ impl Conn {
 
     /// Drain any queued outgoing segments.
     pub fn take_outgoing(&mut self) -> Vec<Vec<u8>> {
-        self.last_marks = std::mem::take(&mut self.outgoing_ecn);
+        // Reuse the two ECN buffers across batches. Keep a modest burst's
+        // worth of storage without pinning the peak on an idle connection.
+        if self.last_marks.capacity() > 256 {
+            self.last_marks = Vec::new();
+        } else {
+            self.last_marks.clear();
+        }
+        std::mem::swap(&mut self.last_marks, &mut self.outgoing_ecn);
         std::mem::take(&mut self.outgoing)
     }
 
@@ -1499,12 +1506,18 @@ impl Conn {
     /// layer sets in each one's header. Not-ECT for all if they are not
     /// what it returned.
     #[cfg_attr(not(any(feature = "vclient", feature = "slirp")), allow(dead_code))]
-    pub(crate) fn ecn_marks(&self, segs: &[Vec<u8>]) -> Vec<IpEcn> {
-        if self.last_marks.len() == segs.len() {
-            self.last_marks.clone()
+    pub(crate) fn ecn_marks<'a>(
+        &'a self,
+        segs: &[Vec<u8>],
+    ) -> impl ExactSizeIterator<Item = IpEcn> + use<'a> {
+        // Only borrow the marks, so the caller can move each segment
+        // directly into its outbox while consuming this iterator.
+        let marks = if self.last_marks.len() == segs.len() {
+            self.last_marks.as_slice()
         } else {
-            vec![IpEcn::NOT_ECT; segs.len()]
-        }
+            &[]
+        };
+        (0..segs.len()).map(move |i| marks.get(i).copied().unwrap_or(IpEcn::NOT_ECT))
     }
 
     // --- Active / passive open --------------------------------------------
@@ -11752,6 +11765,22 @@ mod tests {
         let acks = deliver_marked(&mut s, &out, |_, _| IpEcn::CE);
         deliver_marked(&mut c, &acks, as_is);
         assert!(c.cc.ssthresh() < ssthresh.unwrap(), "no second cut");
+    }
+
+    #[test]
+    fn outgoing_marks_follow_the_last_batch_and_release_large_bursts() {
+        let mut conn = Conn::new(cfg(40172, 80));
+        let batch = vec![Vec::new(); 2];
+        conn.outgoing_ecn.extend([IpEcn::ECT0, IpEcn::NOT_ECT]);
+        conn.take_outgoing();
+        assert!(conn.ecn_marks(&batch).eq([IpEcn::ECT0, IpEcn::NOT_ECT]));
+        assert!(conn.ecn_marks(&batch[..1]).eq([IpEcn::NOT_ECT]));
+        conn.outgoing_ecn.resize(1024, IpEcn::ECT0);
+        conn.take_outgoing();
+        assert_eq!(conn.last_marks.len(), 1024);
+        conn.take_outgoing();
+        assert!(conn.outgoing_ecn.capacity() < 1024);
+        assert!(conn.ecn_marks(&batch).eq([IpEcn::NOT_ECT; 2]));
     }
 
     /// A retransmission is not ECN-capable under classic ECN (RFC 3168

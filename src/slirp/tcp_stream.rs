@@ -366,21 +366,19 @@ impl ConnState {
     /// Whatever made the segments may also have moved the connection's next
     /// timer, which the tick thread learns here.
     pub(crate) fn emit(&self, conn: MutexGuard<'_, Conn>, segs: Vec<Vec<u8>>) {
-        let marks = conn.ecn_marks(&segs);
-        self.emit_marked(conn, segs.into_iter().zip(marks));
+        self.emit_marked(conn, |conn, out| {
+            let marks = conn.ecn_marks(&segs);
+            out.segs.extend(segs.into_iter().zip(marks));
+        });
     }
 
     /// [`emit`](Self::emit) for segments with their codepoints.
-    fn emit_marked(
-        &self,
-        conn: MutexGuard<'_, Conn>,
-        segs: impl IntoIterator<Item = (Vec<u8>, IpEcn)>,
-    ) {
+    fn emit_marked(&self, conn: MutexGuard<'_, Conn>, enqueue: impl FnOnce(&Conn, &mut Outbox)) {
         if let Some(alarm) = self.alarm.get() {
             alarm.arm(conn.next_deadline());
         }
         let mut out = self.outbox.lock().expect("poisoned");
-        out.segs.extend(segs);
+        enqueue(&conn, &mut out);
         drop(conn);
         if out.emitting {
             return;
@@ -399,7 +397,10 @@ impl ConnState {
     /// could reach it), after whatever it has queued already.
     pub(crate) fn send(&self, segs: Vec<Vec<u8>>) {
         let conn = self.conn.lock().expect("poisoned");
-        self.emit_marked(conn, segs.into_iter().map(|s| (s, IpEcn::NOT_ECT)));
+        self.emit_marked(conn, |_, out| {
+            out.segs
+                .extend(segs.into_iter().map(|s| (s, IpEcn::NOT_ECT)));
+        });
     }
 
     /// [`deliver_ecn`](Self::deliver_ecn) for a segment without ECN marks.
