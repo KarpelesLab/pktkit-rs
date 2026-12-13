@@ -10,8 +10,8 @@
 //! `build_packet4` / `build_packet6` helpers (which fill IP + TCP checksums)
 //! and pushed into the virtual network through the stack's dispatch sink.
 
+use super::timers::{Timer, Timers};
 use crate::time::Instant;
-use crate::vtcp::alarm::Alarm;
 use crate::vtcp::ecn::IpEcn;
 use crate::vtcp::segment::Segment;
 use crate::vtcp::waiters::{Waiters, lock_for_delivery};
@@ -132,7 +132,7 @@ impl Endpoints {
 pub(crate) struct ConnState {
     pub(crate) endpoints: Endpoints,
     /// The namespace the connection belongs to (see [`TcpStream::namespace`]).
-    ns: u64,
+    pub(super) ns: u64,
     pub(crate) conn: Mutex<Conn>,
     /// Notified whenever readable/writable/closed status may have changed
     /// (inbound data, state transition, timer tick).
@@ -142,10 +142,7 @@ pub(crate) struct ConnState {
     pub(crate) sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
     /// Segments on their way to the sink, in the order the engine made them.
     outbox: Mutex<Outbox>,
-    /// The stack's tick thread, woken when this connection's next timer
-    /// comes due before it would otherwise look (see
-    /// [`set_alarm`](Self::set_alarm)).
-    alarm: OnceLock<Arc<Alarm>>,
+    pub(super) timer: OnceLock<Timer>,
     /// For a passively opened connection: hands it to its listener once the
     /// handshake completes, unless the deadline passes first.
     pending_accept: Mutex<Option<PendingAccept>>,
@@ -224,17 +221,28 @@ impl ConnState {
             signal: Condvar::new(),
             sink,
             outbox: Mutex::new(Outbox::default()),
-            alarm: OnceLock::new(),
+            timer: OnceLock::new(),
             pending_accept: Mutex::new(None),
             held: Mutex::new(None),
             error: Mutex::new(None),
         })
     }
 
-    /// Have the connection wake `alarm` whenever its next timer moves
-    /// earlier. Without one, it is ticked on its owner's schedule.
-    pub(crate) fn set_alarm(&self, alarm: Arc<Alarm>) {
-        let _ = self.alarm.set(alarm);
+    /// Register before making this state visible or sending its first packet.
+    pub(super) fn set_timers(self: &Arc<Self>, timers: &Arc<Timers>, outbound: bool) {
+        let _ = self.timer.set(Timer::new(timers.clone(), self, outbound));
+    }
+
+    pub(super) fn inspect_bridge_at(&self, at: Instant) {
+        if let Some(timer) = self.timer.get() {
+            timer.timers.inspect_at(at);
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        if let Some(timer) = self.timer.get() {
+            timer.retire();
+        }
     }
 
     fn fail(&self, kind: io::ErrorKind) {
@@ -249,6 +257,9 @@ impl ConnState {
     /// Queue the connection on a listener, through `accept`, once its
     /// handshake completes (see [`complete_accept`](Self::complete_accept)).
     pub(crate) fn set_pending_accept(&self, accept: AcceptFn, hold: HoldFn) {
+        if let Some(timer) = self.timer.get() {
+            timer.retry_accept(true);
+        }
         *self.pending_accept.lock().expect("poisoned") = Some(PendingAccept {
             deadline: Instant::now() + ACCEPT_HANDSHAKE_TIMEOUT,
             accept,
@@ -374,8 +385,8 @@ impl ConnState {
 
     /// [`emit`](Self::emit) for segments with their codepoints.
     fn emit_marked(&self, conn: MutexGuard<'_, Conn>, enqueue: impl FnOnce(&Conn, &mut Outbox)) {
-        if let Some(alarm) = self.alarm.get() {
-            alarm.arm(conn.next_deadline());
+        if let Some(timer) = self.timer.get() {
+            timer.schedule(&conn);
         }
         let mut out = self.outbox.lock().expect("poisoned");
         enqueue(&conn, &mut out);
@@ -694,6 +705,12 @@ pub(crate) fn tick_conn(state: &Arc<ConnState>) -> bool {
     } else {
         // Offer again a connection the accept queue had no room for.
         state.complete_accept();
+    }
+    if let Some(timer) = state.timer.get()
+        && !timer.outbound
+    {
+        let pending = state.pending_accept.lock().expect("poisoned").is_some();
+        timer.retry_accept(pending);
     }
     let mut conn = state.conn.lock().expect("poisoned");
     let ended = conn.fin_received();
@@ -1090,9 +1107,52 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
-    /// A tick that changes nothing a waiter could act on wakes nobody: the
-    /// tick visits every connection of the stack ten times a second, and
-    /// would otherwise wake every thread blocked on one of them as often.
+    #[test]
+    fn index_tracks_pending_accepts_retransmissions_and_retirement() {
+        let timers = Arc::new(Timers::new());
+        let mut peer = peer();
+        let (state, _out) = accepted(&mut peer);
+        state.set_timers(&timers, false);
+        let timer = state.timer.get().unwrap();
+        timer.retry_accept(true);
+        let conn = state.conn.lock().unwrap();
+        for _ in 0..32 {
+            timer.schedule(&conn);
+        }
+        drop(conn);
+        let check = Instant::now() + super::super::timers::HOUSEKEEPING;
+        let ready = timers.ready(check);
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &state));
+
+        // The accept retry goes away before the next timer is armed.
+        timer.retry_accept(false);
+        let mut conn = state.conn.lock().unwrap();
+        let (n, segs) = conn.write(b"awaiting ack");
+        assert_eq!(n, 12);
+        let due = conn.next_deadline().unwrap();
+        state.emit(conn, segs);
+        assert!(timers.ready(due - Duration::from_nanos(1)).is_empty());
+        assert_eq!(timers.ready(due).len(), 1);
+        state.retire();
+        state.abort();
+        assert!(timers.ready(due).is_empty());
+    }
+
+    #[test]
+    fn bridge_inspections_coalesce_on_the_earliest_deadline() {
+        let timers = Timers::new();
+        let now = Instant::now();
+        let later = now + Duration::from_secs(10);
+        timers.inspect_at(later);
+        assert!(!timers.take_inspection(now));
+        timers.inspect_at(now);
+        timers.inspect_at(later);
+        assert!(timers.take_inspection(now));
+        assert!(!timers.take_inspection(later));
+    }
+
+    /// Spurious or early timer visits must not wake blocked threads.
     #[test]
     fn an_idle_tick_wakes_no_waiter() {
         use std::sync::atomic::{AtomicBool, Ordering};

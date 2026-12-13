@@ -34,9 +34,9 @@ use crate::slirp::ns_table::{NsKey, NsTable};
 use crate::slirp::packet::{DEFAULT_MTU, MIN_MTU, fit_link, mss_for_mtu};
 use crate::slirp::tcp_out::{TcpOutConn, build_refused_rst, build_rst_for_stray};
 use crate::slirp::tcp_stream::{ConnState, Endpoints, Offer, tick_conn};
+use crate::slirp::timers::{HOUSEKEEPING, Timers};
 use crate::slirp::udp::{SendFn as UdpSendFn, UdpConn};
 use crate::slirp::udp6::{SendFn as UdpSendFn6, UdpConn6};
-use crate::vtcp::alarm::Alarm;
 use crate::vtcp::autotune::{AUTOTUNE_BUDGET, Budget};
 use crate::vtcp::ecn::IpEcn;
 use crate::vtcp::fastopen::{self, Gate};
@@ -142,9 +142,6 @@ const MAX_UDP_FLOWS: usize = if cfg!(test) { 8 } else { 2048 };
 
 /// Time a UDP flow may sit idle before its socket is reaped.
 const UDP_IDLE: Duration = Duration::from_secs(60);
-/// Longest the TCP tick thread sleeps: the handshake deadlines and the
-/// TIME-WAIT caps are checked when it wakes, not on deadlines of their own.
-const HOUSEKEEPING: Duration = Duration::from_millis(100);
 
 /// The error for an operation on a stack that has been shut down.
 fn shut_down() -> io::Error {
@@ -253,7 +250,7 @@ struct Inner {
     fast_open_gate: Arc<Gate>,
     closed: AtomicBool,
     /// Wakes the tick thread when a connection's timer comes due.
-    alarm: Arc<Alarm>,
+    timers: Arc<Timers>,
 }
 
 /// A namespace-isolated [`L3Device`] handed out by [`Stack::connect_l3`].
@@ -359,7 +356,7 @@ impl Stack {
             tuning: RwLock::new(Tuning::default()),
             fast_open_gate: Gate::new(fastopen::MAX_PENDING),
             closed: AtomicBool::new(false),
-            alarm: Arc::new(Alarm::new()),
+            timers: Arc::new(Timers::new()),
         });
 
         // Maintenance thread: GC idle UDP flows and closed TCP connections.
@@ -395,73 +392,40 @@ impl Stack {
             }
         });
 
-        // Tick thread: drive vtcp timers (RTO / delayed ACK / keepalive /
-        // TIME-WAIT) for every vtcp-backed connection — both inbound
-        // accepts (`virt_tcp*`) and outbound NAT bridges (`tcp*`) — as they
-        // come due, and reap any that have reached CLOSED. Each connection
-        // arms the alarm with its next deadline as it is ticked, and again
-        // whenever its traffic moves that earlier; the handshake deadlines
-        // and TIME-WAIT caps are looked at on every wakeup, at least every
-        // HOUSEKEEPING.
+        // Keep the alarm alive while sleeping, without retaining the stack.
         let weak_tick = Arc::downgrade(&inner);
-        let alarm = inner.alarm.clone();
+        let timers = inner.timers.clone();
         thread::spawn(move || {
+            let mut shared = false;
+            let mut inspect = Instant::now() + HOUSEKEEPING;
             loop {
-                alarm.sleep_until(Instant::now() + HOUSEKEEPING);
-                let inner = match weak_tick.upgrade() {
-                    Some(i) => i,
-                    None => return,
+                timers.alarm.sleep_until(inspect);
+                let Some(inner) = weak_tick.upgrade() else {
+                    return;
                 };
                 if inner.closed.load(Ordering::Acquire) {
                     return;
                 }
-                alarm.begin();
-                let conns: Vec<(Key, Arc<ConnState>)> = inner
-                    .virt_tcp
-                    .lock()
-                    .expect("poisoned")
-                    .iter()
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect();
-                let mut dead = Vec::new();
-                for (k, cs) in conns {
-                    if tick_conn(&cs) {
-                        dead.push(k);
-                    }
-                }
-                if !dead.is_empty() {
-                    let mut t = inner.virt_tcp.lock().expect("poisoned");
-                    for k in dead {
-                        t.remove(&k);
-                    }
-                }
-                let conns6: Vec<(Key6, Arc<ConnState>)> = inner
-                    .virt_tcp6
-                    .lock()
-                    .expect("poisoned")
-                    .iter()
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect();
-                let mut dead6 = Vec::new();
-                for (k, cs) in conns6 {
-                    if tick_conn(&cs) {
-                        dead6.push(k);
-                    }
-                }
-                if !dead6.is_empty() {
-                    let mut t = inner.virt_tcp6.lock().expect("poisoned");
-                    for k in dead6 {
-                        t.remove(&k);
-                    }
-                }
-
-                // Outbound NAT bridges: tick the virtual-side engine; reap when the
-                // bridge has fully torn down.
+                timers.alarm.begin();
                 let now = Instant::now();
-                let shared = ns0_shared(&inner);
-                tick_outbound(&inner.tcp, &inner.tcp_time_wait, now, shared);
-                tick_outbound(&inner.tcp6, &inner.tcp6_time_wait, now, shared);
-                drop(inner);
+                for cs in timers.ready(now) {
+                    if tick_conn(&cs) && !cs.timer.get().unwrap().outbound {
+                        Self::forget_passive(&inner, &cs);
+                    }
+                }
+                // Recount only after a bridge changed, a handshake ran
+                // out of time or namespace 0's share changed. Never walk
+                // all four tables just because one flow needs a delayed ACK.
+                if now >= inspect {
+                    inspect = now + HOUSEKEEPING;
+                    let was_shared = shared;
+                    shared = ns0_shared(&inner);
+                    if timers.take_inspection(now) || was_shared != shared {
+                        tick_outbound(&inner.tcp, &inner.tcp_time_wait, now, shared);
+                        tick_outbound(&inner.tcp6, &inner.tcp6_time_wait, now, shared);
+                    }
+                }
+                timers.rearm();
             }
         });
 
@@ -713,7 +677,7 @@ impl Stack {
             let _ = l.close();
         }
         Self::close_flows(&self.inner, |_| true);
-        self.inner.alarm.ring();
+        self.inner.timers.alarm.ring();
         // Namespace sides point back at the stack; dropping them here breaks
         // that cycle for peers whose cleanup never runs.
         self.inner.ns_sides.lock().expect("poisoned").clear();
@@ -884,7 +848,7 @@ impl Stack {
         //    TIME-WAIT gives way to a new connection's SYN on its 4-tuple.
         let mut virt = inner.virt_tcp.lock().expect("poisoned").get(&key).cloned();
         if virt.as_ref().is_some_and(|st| takes_new_syn(&st.conn, tcp)) {
-            inner.virt_tcp.lock().expect("poisoned").remove(&key);
+            Self::forget_passive(inner, virt.as_ref().unwrap());
             virt = None;
         }
         if let Some(state) = virt {
@@ -892,7 +856,7 @@ impl Stack {
                 state.deliver_ecn(&seg, ecn);
             }
             if !state.complete_accept() {
-                inner.virt_tcp.lock().expect("poisoned").remove(&key);
+                Self::forget_passive(inner, &state);
             }
             return Ok(());
         }
@@ -915,8 +879,16 @@ impl Stack {
             .as_ref()
             .is_some_and(|c| takes_new_syn(&c.state().conn, tcp))
         {
-            inner.tcp.lock().expect("poisoned").remove(&key);
-            existing = None;
+            let mut table = inner.tcp.lock().expect("poisoned");
+            if table
+                .get(&key)
+                .is_some_and(|c| Arc::ptr_eq(c, existing.as_ref().unwrap()))
+            {
+                let old = table.remove(&key).unwrap();
+                old.state().retire();
+                inner.timers.inspect_at(Instant::now());
+            }
+            existing = table.get(&key).cloned();
         }
         if let Some(c) = existing {
             return c.handle_segment(tcp, ecn);
@@ -1006,7 +978,7 @@ impl Stack {
             Some(inner.fast_open_gate.clone()),
             sink,
         );
-        conn.state().set_alarm(inner.alarm.clone());
+        conn.state().set_timers(&inner.timers, true);
         let (share, scope) = (budget_share(inner, ns), tfo_scope(inner, ns));
         {
             let mut c = conn.state().conn.lock().expect("poisoned");
@@ -1163,7 +1135,7 @@ impl Stack {
         conn.set_fast_open_scope(tfo_scope(inner, ns));
         let synack = conn.accept_syn_ecn(&seg, ecn);
         let state = ConnState::new_in(ns, endpoints, conn, Self::sink(inner, ns));
-        state.set_alarm(inner.alarm.clone());
+        state.set_timers(&inner.timers, false);
         Self::register_passive(table, key, state, listener, Some(slot), synack);
         Ok(())
     }
@@ -1205,9 +1177,61 @@ impl Stack {
             (Some(slot), Vec::new())
         };
         let state = ConnState::new_in(ns, endpoints, conn, Self::sink(inner, ns));
-        state.set_alarm(inner.alarm.clone());
+        state.set_timers(&inner.timers, false);
         Self::register_passive(table, key, state, listener, slot, segs);
         Ok(())
+    }
+
+    /// A tuple can be reused while a tick or packet callback holds the
+    /// old state. Only reap the stream which actually finished.
+    fn forget_passive(inner: &Inner, state: &Arc<ConnState>) {
+        fn remove<K: NsKey>(
+            table: &Mutex<NsTable<K, Arc<ConnState>>>,
+            key: K,
+            state: &Arc<ConnState>,
+        ) {
+            let mut table = table.lock().expect("poisoned");
+            if table.get(&key).is_some_and(|s| Arc::ptr_eq(s, state)) {
+                table.remove(&key);
+            }
+        }
+        state.retire();
+        let ns = state.ns;
+        match state.endpoints {
+            Endpoints::V4 {
+                local_ip,
+                local_port,
+                remote_ip,
+                remote_port,
+                ..
+            } => remove(
+                &inner.virt_tcp,
+                Key {
+                    ns,
+                    src_ip: remote_ip.octets(),
+                    src_port: remote_port,
+                    dst_ip: local_ip.octets(),
+                    dst_port: local_port,
+                },
+                state,
+            ),
+            Endpoints::V6 {
+                local_ip,
+                local_port,
+                remote_ip,
+                remote_port,
+            } => remove(
+                &inner.virt_tcp6,
+                Key6 {
+                    ns,
+                    src_ip: remote_ip.octets(),
+                    src_port: remote_port,
+                    dst_ip: local_ip.octets(),
+                    dst_port: local_port,
+                },
+                state,
+            ),
+        }
     }
 
     /// Put a passively opened connection in `table` under `key`, to be
@@ -1232,11 +1256,18 @@ impl Stack {
             }),
             Box::new(move |s| hold.upgrade().is_some_and(|l| l.hold(s))),
         );
-        table.lock().expect("poisoned").insert(key, state.clone());
+        let old = table.lock().expect("poisoned").insert(key, state.clone());
+        if let Some(old) = old {
+            old.retire();
+        }
         state.send(segs);
         // A connection from a cookie is established already.
         if !state.complete_accept() {
-            table.lock().expect("poisoned").remove(&key);
+            state.retire();
+            let mut table = table.lock().expect("poisoned");
+            if table.get(&key).is_some_and(|s| Arc::ptr_eq(s, &state)) {
+                table.remove(&key);
+            }
         }
     }
 
@@ -1410,7 +1441,7 @@ impl Stack {
         //    TIME-WAIT gives way to a new connection's SYN on its 4-tuple.
         let mut virt = inner.virt_tcp6.lock().expect("poisoned").get(&key).cloned();
         if virt.as_ref().is_some_and(|st| takes_new_syn(&st.conn, tcp)) {
-            inner.virt_tcp6.lock().expect("poisoned").remove(&key);
+            Self::forget_passive(inner, virt.as_ref().unwrap());
             virt = None;
         }
         if let Some(state) = virt {
@@ -1418,7 +1449,7 @@ impl Stack {
                 state.deliver_ecn(&seg, ecn);
             }
             if !state.complete_accept() {
-                inner.virt_tcp6.lock().expect("poisoned").remove(&key);
+                Self::forget_passive(inner, &state);
             }
             return Ok(());
         }
@@ -1439,8 +1470,16 @@ impl Stack {
             .as_ref()
             .is_some_and(|c| takes_new_syn(&c.state().conn, tcp))
         {
-            inner.tcp6.lock().expect("poisoned").remove(&key);
-            existing = None;
+            let mut table = inner.tcp6.lock().expect("poisoned");
+            if table
+                .get(&key)
+                .is_some_and(|c| Arc::ptr_eq(c, existing.as_ref().unwrap()))
+            {
+                let old = table.remove(&key).unwrap();
+                old.state().retire();
+                inner.timers.inspect_at(Instant::now());
+            }
+            existing = table.get(&key).cloned();
         }
         if let Some(c) = existing {
             return c.handle_segment(tcp, ecn);
@@ -1514,7 +1553,7 @@ impl Stack {
             Some(inner.fast_open_gate.clone()),
             sink,
         );
-        conn.state().set_alarm(inner.alarm.clone());
+        conn.state().set_timers(&inner.timers, true);
         let (share, scope) = (budget_share(inner, ns), tfo_scope(inner, ns));
         {
             let mut c = conn.state().conn.lock().expect("poisoned");
@@ -1758,7 +1797,9 @@ impl Stack {
             .into_iter()
             .chain(take(&inner.virt_tcp6, |k| k.ns, &which))
             .collect();
+        inner.timers.inspect_at(Instant::now());
         for state in virt {
+            state.retire();
             state.abort();
         }
         for c in take(&inner.tcp, |k| k.ns, &which).into_iter().chain(take(
@@ -1766,6 +1807,7 @@ impl Stack {
             |k| k.ns,
             &which,
         )) {
+            c.state().retire();
             c.close();
         }
         for c in take(&inner.udp, |k| k.ns, &which) {
@@ -2036,7 +2078,7 @@ fn outbound_slot_free<K: NsKey>(
         && mine.saturating_sub(my_tw) < live_cap
 }
 
-/// Drive the timers of every outbound bridge in `table`, reset those whose
+/// Inspect outbound bridges in `table`, reset those whose
 /// client has not completed the handshake in time, reap those that have
 /// torn down, and keep those in TIME-WAIT within [`MAX_TIME_WAIT`] by
 /// dropping the oldest early.
@@ -2060,7 +2102,6 @@ fn tick_outbound<K: NsKey>(
     let mut dead = Vec::new();
     let mut waiting = Vec::new();
     for (k, c) in out {
-        tick_conn(c.state());
         if c.handshake_expired(now) {
             c.close();
         }
@@ -2118,6 +2159,7 @@ fn tick_outbound<K: NsKey>(
     // blocked reading it; outside the table lock, as close() may emit and
     // so re-enter `send`.
     for c in gone {
+        c.state().retire();
         c.close();
     }
 }
@@ -2143,6 +2185,7 @@ fn reap_closed<K: NsKey>(table: &Mutex<NsTable<K, Arc<TcpOutConn>>>) {
     };
     // Outside the table lock, as close() may emit and so re-enter `send`.
     for c in gone {
+        c.state().retire();
         c.close();
     }
 }

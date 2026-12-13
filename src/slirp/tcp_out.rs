@@ -267,8 +267,9 @@ impl TcpOutConn {
         // back through the sink before `emit` even returns. (Harmless
         // before the engine has the SYN: only a synchronized connection
         // starts the pumps, and the deadline is far off.)
-        *self.handshake.lock().expect("poisoned") =
-            Some((Instant::now() + HANDSHAKE_TIMEOUT, remote_read));
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        *self.handshake.lock().expect("poisoned") = Some((deadline, remote_read));
+        self.state.inspect_bridge_at(deadline);
         let mut conn = self.state.conn.lock().expect("poisoned");
         let synack = conn.accept_syn_ecn(syn, self.syn_ecn);
         *pending = None;
@@ -316,17 +317,23 @@ impl TcpOutConn {
     /// pumps, and the caller should [`close`](Self::close) the bridge.
     pub(crate) fn handshake_expired(&self, now: Instant) -> bool {
         let mut hs = self.handshake.lock().expect("poisoned");
-        let due = hs.as_ref().is_some_and(|(deadline, _)| now >= *deadline);
+        let Some((deadline, _)) = hs.as_ref() else {
+            return false;
+        };
+        if *deadline > now {
+            // An earlier inspection for another bridge consumed the alarm.
+            self.state.inspect_bridge_at(*deadline);
+            return false;
+        }
         // An ACK that has completed the handshake but not yet started the
         // pumps wins: the connection is up, and resetting it would lose it.
-        if !due
-            || self
-                .state
-                .conn
-                .lock()
-                .expect("poisoned")
-                .state()
-                .is_synchronized()
+        if self
+            .state
+            .conn
+            .lock()
+            .expect("poisoned")
+            .state()
+            .is_synchronized()
         {
             return false;
         }
@@ -347,6 +354,7 @@ impl TcpOutConn {
             // RST means the client gave up, so the dial's result is moot.
             if seg.has_flag(crate::vtcp::segment::flags::RST) {
                 self.closed.store(true, Ordering::SeqCst);
+                self.state.inspect_bridge_at(Instant::now());
                 self.orphan_dial();
             }
             return Ok(());
@@ -573,6 +581,7 @@ impl TcpOutConn {
     fn teardown_remote_read(&self) {
         self.shutdown_remote(Shutdown::Both);
         self.closed.store(true, Ordering::Release);
+        self.state.inspect_bridge_at(Instant::now());
         self.state.signal.notify_all();
     }
 }

@@ -49,8 +49,8 @@ impl Alarm {
     }
 
     /// A connection's earliest timer is now `deadline`: have the tick
-    /// thread up in time for it. Cheap when it already is, which is nearly
-    /// always, so call it after anything that may have moved the deadline.
+    /// thread up in time for it. Also arm with the earliest remaining
+    /// indexed deadline after dispatching a batch of due connections.
     pub(crate) fn arm(&self, deadline: Option<Instant>) {
         let Some(d) = deadline else {
             return;

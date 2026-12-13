@@ -36,6 +36,7 @@ mod ns_table;
 mod packet;
 mod tcp_out;
 mod tcp_stream;
+mod timers;
 mod udp;
 mod udp6;
 mod usernat;
