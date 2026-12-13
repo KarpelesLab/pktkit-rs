@@ -51,8 +51,17 @@ pub extern "C" fn wg_handshake() -> i32 {
     b.process_packet(&keepalive.response, &addr).unwrap();
     let sealed = a.encrypt(b"hello from wasm", &b.public_key()).unwrap();
     let opened = b.process_packet(&sealed, &addr).unwrap();
-    check!(-1, opened.ty == PacketType::TransportData, "wg: got {:?}", opened.ty);
-    check!(-2, opened.data == b"hello from wasm", "wg: payload mismatch");
+    check!(
+        -1,
+        opened.ty == PacketType::TransportData,
+        "wg: got {:?}",
+        opened.ty
+    );
+    check!(
+        -2,
+        opened.data == b"hello from wasm",
+        "wg: payload mismatch"
+    );
     b.maintenance();
     say("wg: handshake and transport ok");
     1
@@ -66,7 +75,11 @@ pub extern "C" fn pcap_timestamp() -> i32 {
     drop(w);
     // Global header is 24 bytes; the record's seconds field comes first.
     let secs = u32::from_le_bytes(buf[24..28].try_into().unwrap());
-    check!(-1, secs > 1_700_000_000, "pcap: timestamp {secs} is not now");
+    check!(
+        -1,
+        secs > 1_700_000_000,
+        "pcap: timestamp {secs} is not now"
+    );
     say(&format!("pcap: record stamped {secs}"));
     1
 }
@@ -87,6 +100,7 @@ struct Transfer {
     server: Option<TcpConn>,
     sent: usize,
     received: usize,
+    restored: bool,
     replied: bool,
     reply: Vec<u8>,
     started: Instant,
@@ -120,6 +134,7 @@ pub extern "C" fn tcp_start() -> i32 {
         server: None,
         sent: 0,
         received: 0,
+        restored: false,
         replied: false,
         reply: Vec::new(),
         started: Instant::now(),
@@ -159,6 +174,18 @@ pub extern "C" fn tcp_step() -> i32 {
         }
     }
 
+    // Move the sender to a fresh client mid-transfer. The link keeps
+    // packets in flight, the peer and the application keep their offsets.
+    if !t.restored && t.sent > 0 {
+        let image = t.client.snapshot().unwrap();
+        t.a.close_silently().unwrap();
+        t.a = Client::new(ClientConfig::default().prefix(t.a.addr()));
+        t.client = t.a.restore_tcp(&image).unwrap();
+        connect_l3(t.a.clone(), t.link.clone());
+        t.restored = true;
+        say(&format!("tcp: restored {}-byte snapshot", image.len()));
+    }
+
     if let Some(server) = &t.server {
         let mut buf = [0u8; 8192];
         loop {
@@ -193,7 +220,11 @@ pub extern "C" fn tcp_step() -> i32 {
                     "tcp: {TOTAL} bytes and reply in {:?}, recovering from {drops} drops",
                     t.started.elapsed()
                 ));
-                check!(-7, drops > 0, "tcp: the link dropped nothing, so no retransmit ran");
+                check!(
+                    -7,
+                    drops > 0,
+                    "tcp: the link dropped nothing, so no retransmit ran"
+                );
                 return 1;
             }
             Ok(0) => break,
