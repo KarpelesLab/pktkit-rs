@@ -40,40 +40,50 @@ pub struct SackBlock {
 
 /// Parse the options portion of a TCP header. Stops at end-of-options or a
 /// malformed entry; never panics.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn parse_options(raw: &[u8]) -> Vec<TcpOption> {
-    // Room for what a segment usually carries (timestamps and SACK, or a
-    // SYN's four), without growing.
-    let mut opts = Vec::with_capacity(4);
+    let mut opts = Vec::new();
+    parse_options_into(raw, &mut opts);
+    opts
+}
+
+/// Keep the storage for repeated options such as timestamps. A shorter
+/// header or the first invalid option terminates the new list completely.
+pub(super) fn parse_options_into(raw: &[u8], opts: &mut Vec<TcpOption>) {
     let mut i = 0;
+    let mut count = 0;
     while i < raw.len() {
         let k = raw[i];
-        if k == kind::End {
-            break;
-        }
-        if k == kind::Nop {
-            opts.push(TcpOption {
-                kind: kind::Nop,
-                data: Vec::new(),
-            });
-            i += 1;
-            continue;
-        }
-        if i + 1 >= raw.len() {
-            break;
-        }
-        let l = raw[i + 1] as usize;
-        if l < 2 || i + l > raw.len() {
-            break;
-        }
-        let data = if l > 2 {
-            raw[i + 2..i + l].to_vec()
-        } else {
-            Vec::new()
+        let data = match k {
+            kind::End => break,
+            kind::Nop => {
+                i += 1;
+                &[][..]
+            }
+            _ => {
+                let Some(&l) = raw.get(i + 1) else { break };
+                let len = usize::from(l);
+                if len < 2 || i + len > raw.len() {
+                    break;
+                }
+                let bytes = &raw[i + 2..i + len];
+                i += len;
+                bytes
+            }
         };
-        opts.push(TcpOption { kind: k, data });
-        i += l;
+        if let Some(opt) = opts.get_mut(count) {
+            opt.kind = k;
+            opt.data.clear();
+            opt.data.extend_from_slice(data);
+        } else {
+            opts.push(TcpOption {
+                kind: k,
+                data: data.to_vec(),
+            });
+        }
+        count += 1;
     }
-    opts
+    opts.truncate(count);
 }
 
 /// Serialize options into wire format, padding to a 4-byte boundary with

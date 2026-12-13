@@ -27,6 +27,7 @@ use crate::vtcp::syncookie::SynCookies;
 use crate::vtcp::waiters::{Waiters, lock_for_delivery};
 use crate::vtcp::{Conn, ConnConfig, State, Tuning, segment::Segment};
 use crate::{IpPrefix, Packet, Protocol, checksum};
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self};
 #[cfg(test)]
@@ -56,6 +57,12 @@ impl Alarm {
 /// Periodically release the weakly owned tick thread if its stack has gone.
 #[cfg(not(target_family = "wasm"))]
 const HOUSEKEEPING: Duration = Duration::from_secs(5);
+
+thread_local! {
+    // Share one scratch segment across connections on this thread. It is
+    // taken by value, so an inline reply never borrows the caller's data.
+    static INBOUND: Cell<Segment> = Cell::new(Segment::default());
+}
 
 /// 4-tuple identifying a connection from the client's point of view.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -1247,7 +1254,8 @@ impl TcpStack {
             return true;
         }
         let payload = pkt.payload();
-        let seg = match Segment::parse(payload) {
+        let scratch = INBOUND.try_with(Cell::take).unwrap_or_default();
+        let mut seg = match Segment::parse_reusing(payload, scratch) {
             Ok(s) => s,
             Err(_) => return false,
         };
@@ -1264,7 +1272,9 @@ impl TcpStack {
         // Existing connection (dialed or previously accepted)? One in
         // TIME-WAIT gives way to a new connection's SYN on its 4-tuple.
         let mut existing = self.conns.lock().unwrap().get(&key).cloned();
-        if let Some(st) = existing.as_ref() {
+        if seg.flags & (flags::SYN | flags::ACK | flags::RST) == flags::SYN
+            && let Some(st) = existing.as_ref()
+        {
             let mut conn = st.conn.lock().unwrap();
             if conn.accepts_new_syn(&seg) {
                 // A handle can outlive this table entry. Finish TIME-WAIT
@@ -1298,18 +1308,13 @@ impl TcpStack {
                 // stream that had ended from one cut short.
                 let ended = conn.fin_received();
                 let before = Waiters::of(&conn);
-                let segs = if state.admit(&seg) {
-                    conn.handle_segment_ecn(&seg, ecn)
-                } else {
-                    // Its ACK and window still count; the data, and a FIN
-                    // that follows it, the peer sends again.
-                    let bare = Segment {
-                        payload: Vec::new(),
-                        flags: seg.flags & !(flags::FIN | flags::PSH),
-                        ..seg.clone()
-                    };
-                    conn.handle_segment_ecn(&bare, ecn)
-                };
+                if !state.admit(&seg) {
+                    // Its ACK and window still count. The peer sends the
+                    // unaccepted payload and any following FIN again.
+                    seg.payload.clear();
+                    seg.flags &= !(flags::FIN | flags::PSH);
+                }
+                let segs = conn.handle_segment_ecn(&seg, ecn);
                 // Noted under the lock, before sending anything: the reply
                 // can loop back through a synchronous link and close the
                 // connection before this function returns.
@@ -1321,6 +1326,12 @@ impl TcpStack {
                 }
                 wake = before.wake(&conn);
                 state.queue(&conn, segs);
+            }
+            // The engine has consumed the segment. Hand its buffers back
+            // before flushing a synchronous reply. Avoid retaining a jumbo
+            // payload or an unusually long option list on an idle thread.
+            if seg.payload.capacity() <= 4096 && seg.options.capacity() <= 8 {
+                let _ = INBOUND.try_with(|cache| cache.set(seg));
             }
             // The client's sink contains a panicking handler, but a sink
             // that does not must still not cost this connection its accept
@@ -1868,6 +1879,50 @@ mod tests {
                 seg.payload
             );
         }
+    }
+
+    #[test]
+    fn inline_replies_and_timer_calls_can_reuse_the_ingress_buffer() {
+        use crate::L3Device;
+        use crate::vclient::{Client, ClientConfig};
+        let client = |addr: &str| {
+            Client::new(
+                ClientConfig::default()
+                    .prefix(addr.parse().unwrap())
+                    .tcp(Tuning::default().pacing(false)),
+            )
+        };
+        let a = client("10.0.0.1/24");
+        let b = client("10.0.0.2/24");
+        for (src, dst) in [(&a, &b), (&b, &a)] {
+            let peer = Arc::downgrade(dst);
+            src.set_handler(Arc::new(move |pkt| {
+                let dst = peer.upgrade().unwrap();
+                dst.tick();
+                dst.send(pkt)
+            }));
+        }
+        let listener = b.listen_tcp(80).unwrap();
+        listener.set_nonblocking(true);
+        let tx = a
+            .dial_tcp_nonblocking("10.0.0.2:80".parse().unwrap())
+            .unwrap();
+        let rx = listener.accept().unwrap();
+        for c in [&tx, &rx] {
+            c.set_nonblocking(true);
+            c.set_nodelay(true).unwrap();
+        }
+        for n in [1400, 1, 129, 5000, 5] {
+            let data = vec![n as u8; n];
+            for (sender, receiver) in [(&tx, &rx), (&rx, &tx)] {
+                assert_eq!(sender.write(&data).unwrap(), n);
+                let mut received = vec![0; n];
+                assert_eq!(receiver.read(&mut received).unwrap(), n);
+                assert_eq!(received, data);
+            }
+        }
+        a.close_silently().unwrap();
+        b.close_silently().unwrap();
     }
 
     #[test]

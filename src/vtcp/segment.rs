@@ -72,6 +72,12 @@ pub struct Segment {
 impl Segment {
     /// Parse a raw TCP segment (no IP header).
     pub fn parse(raw: &[u8]) -> Result<Self> {
+        Self::parse_reusing(raw, Self::default())
+    }
+
+    /// Refill the owned buffers from a previous parse. No references to
+    /// the input packet escape, including if delivery is reentrant.
+    pub(crate) fn parse_reusing(raw: &[u8], previous: Self) -> Result<Self> {
         if raw.len() < 20 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -95,15 +101,12 @@ impl Segment {
             window: u16::from_be_bytes([raw[14], raw[15]]),
             checksum: u16::from_be_bytes([raw[16], raw[17]]),
             urgent: u16::from_be_bytes([raw[18], raw[19]]),
-            options: Vec::new(),
-            payload: Vec::new(),
+            options: previous.options,
+            payload: previous.payload,
         };
-        if data_off > 20 {
-            s.options = options::parse_options(&raw[20..data_off]);
-        }
-        if data_off < raw.len() {
-            s.payload = raw[data_off..].to_vec();
-        }
+        options::parse_options_into(&raw[20..data_off], &mut s.options);
+        s.payload.clear();
+        s.payload.extend_from_slice(&raw[data_off..]);
         Ok(s)
     }
 
@@ -235,6 +238,38 @@ mod tests {
             .push(options::timestamp_option(0xfedc_ba98, 0x7654_3210));
         seg.payload = b"test".to_vec();
         assert_eq!(ip[40..], seg.marshal());
+    }
+
+    #[test]
+    fn reused_buffers_replace_header_options_and_payload() {
+        let old = Segment {
+            flags: flags::ACK | flags::FIN,
+            ae: true,
+            options: vec![options::timestamp_option(1, 2), mss_option(1460)],
+            payload: b"previous data".to_vec(),
+            ..Default::default()
+        };
+        let next = Segment {
+            flags: flags::ACK,
+            options: vec![options::timestamp_option(3, 4)],
+            payload: b"new".to_vec(),
+            ..Default::default()
+        };
+        let options = old.options[0].data.as_ptr();
+        let payload = old.payload.as_ptr();
+        let parsed = Segment::parse_reusing(&next.marshal(), old).unwrap();
+        assert_eq!(parsed.options[0].data.as_ptr(), options);
+        assert_eq!(parsed.payload.as_ptr(), payload);
+        assert_eq!(parsed.marshal(), next.marshal());
+        // A malformed length terminates parsing even with a valid option
+        // still in the scratch space.
+        let mut raw = next.marshal();
+        raw[21] = 1;
+        let parsed = Segment::parse_reusing(&raw, parsed).unwrap();
+        assert!(parsed.options.is_empty());
+        let bare = Segment::default().marshal();
+        let parsed = Segment::parse_reusing(&bare, parsed).unwrap();
+        assert_eq!(parsed.marshal(), bare);
     }
 
     #[test]
