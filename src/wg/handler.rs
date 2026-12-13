@@ -1161,11 +1161,23 @@ impl Handler {
         });
     }
 
-    /// Drop all per-connection state. Peer authorizations survive.
+    /// Drop connection state and cancel handshake retries. Authorizations
+    /// and persistent keepalive intervals survive. A configured keepalive
+    /// will restart the connection after its interval if polling continues.
     pub fn close(&self) -> Result<()> {
         self.handshakes.lock().expect("handshakes lock").clear();
         self.keypairs.write().expect("keypairs lock").clear();
         self.sessions.write().expect("sessions lock").clear();
+        let now = Instant::now();
+        for peer in self.peers() {
+            self.with_timers(&peer, |t| {
+                *t = PeerTimers {
+                    persistent_keepalive: t.persistent_keepalive,
+                    last_sent: t.persistent_keepalive.map(|_| now),
+                    ..PeerTimers::default()
+                };
+            });
+        }
         Ok(())
     }
 
@@ -1973,6 +1985,27 @@ mod tests {
             back(&mut t.reply_due_since);
             back(&mut t.last_sent);
         });
+    }
+
+    #[test]
+    fn close_cancels_retries_and_preserves_persistent_keepalive() {
+        let (a, b) = pair();
+        let peer = b.public_key();
+        a.initiate_handshake(&peer).unwrap();
+        let due = a.next_timer_deadline().unwrap();
+        a.close().unwrap();
+        assert_eq!(a.next_timer_deadline(), None);
+        assert!(a.poll_timers_at(due).is_empty());
+        assert!(a.is_authorized_peer(&peer));
+
+        let every = Duration::from_secs(30);
+        a.set_persistent_keepalive(&peer, Some(every));
+        a.initiate_handshake(&peer).unwrap();
+        let before = Instant::now();
+        a.close().unwrap();
+        let next = a.next_timer_deadline().unwrap();
+        assert!(next >= before + every);
+        assert!(next <= Instant::now() + every);
     }
 
     #[test]

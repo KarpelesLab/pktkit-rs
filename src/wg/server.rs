@@ -92,7 +92,7 @@ pub struct Server {
     maintenance_interval: Duration,
     read_buffer_size: usize,
 
-    conn: Mutex<Option<Arc<UdpSocket>>>,
+    sockets: Mutex<Vec<Arc<UdpSocket>>>,
     done: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 
@@ -303,7 +303,7 @@ impl Server {
                 on_peer_connected: cfg.on_peer_connected,
                 maintenance_interval: interval,
                 read_buffer_size: rb,
-                conn: Mutex::new(None),
+                sockets: Mutex::new(Vec::new()),
                 done: Arc::new(AtomicBool::new(false)),
                 threads: Mutex::new(Vec::new()),
                 peer_addrs: RwLock::new(std::collections::HashMap::new()),
@@ -330,7 +330,15 @@ impl Server {
         // Single short read timeout so close() unblocks promptly.
         conn.set_read_timeout(Some(Duration::from_millis(500)))?;
 
-        *self.conn.lock().expect("conn lock") = Some(conn.clone());
+        // Serialize registration with close's drain of the worker list.
+        let mut threads = self.threads.lock().expect("threads lock");
+        if self.done.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.sockets
+            .lock()
+            .expect("sockets lock")
+            .push(conn.clone());
 
         // Spawn the maintenance thread. It lives as long as this call:
         // however the read loop ends, `_stop` tells it to go, rather than
@@ -345,7 +353,11 @@ impl Server {
         let done = self.done.clone();
         let alarm = self.alarm.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let _stop = StopOnDrop(stop.clone(), alarm.clone());
+        let _stop = StopOnDrop {
+            server: self,
+            conn: &conn,
+            stop: stop.clone(),
+        };
         let maint = thread::Builder::new()
             .name("wg-maint".into())
             .spawn(move || {
@@ -375,21 +387,22 @@ impl Server {
                     alarm.sleep(rings, next.map(|d| d.max(floor.unwrap_or(d))), stopped);
                 }
             })?;
-        self.threads.lock().expect("threads lock").push(maint);
+        threads.push(maint);
+        drop(threads);
 
         // Reader: run inline (blocking) so caller's `serve` is the read loop.
-        self.read_loop(conn);
+        self.read_loop(&conn);
         Ok(())
     }
 
-    fn read_loop(&self, conn: Arc<UdpSocket>) {
+    fn read_loop(&self, conn: &UdpSocket) {
         let mut buf = vec![0u8; self.read_buffer_size];
         while !self.done.load(Ordering::SeqCst) {
             match conn.recv_from(&mut buf) {
                 Ok((n, addr)) => {
                     // Copy out so the buffer can be reused on the next iteration.
                     let data = buf[..n].to_vec();
-                    self.process_incoming(&data, addr, &conn);
+                    self.process_incoming(&data, addr, conn);
                 }
                 Err(e) => match e.kind() {
                     // An ICMP unreachable from one peer surfaces here (as
@@ -407,16 +420,22 @@ impl Server {
         }
     }
 
+    // Send on the most recently started reader's socket. If it exits,
+    // another reader may still be serving, even on the same socket.
+    fn socket(&self) -> Result<Arc<UdpSocket>> {
+        self.sockets
+            .lock()
+            .expect("sockets lock")
+            .last()
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "server not serving"))
+    }
+
     /// Handle `data` as if it had just arrived from `addr`: reply, record
     /// the peer's address and fire the callbacks. For a handshake held back
     /// while its peer was being authorized.
     pub(crate) fn handle_packet(&self, data: &[u8], addr: SocketAddr) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .expect("conn lock")
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "server not serving"))?;
+        let conn = self.socket()?;
         self.process_incoming(data, addr, &conn);
         Ok(())
     }
@@ -496,7 +515,7 @@ impl Server {
         if actions.is_empty() {
             return;
         }
-        let Some(conn) = self.conn.lock().expect("conn lock").clone() else {
+        let Ok(conn) = self.socket() else {
             return;
         };
         for (_, action) in actions {
@@ -676,12 +695,7 @@ impl Server {
             .get(peer_key)
             .copied()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address known for peer"))?;
-        let conn = self
-            .conn
-            .lock()
-            .expect("conn lock")
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "server not serving"))?;
+        let conn = self.socket()?;
         match handler.encrypt(data, peer_key) {
             Ok(ct) => {
                 conn.send_to(&ct, addr)?;
@@ -742,12 +756,7 @@ impl Server {
         addr: SocketAddr,
         handler: &Arc<Handler>,
     ) -> Result<()> {
-        let conn = self
-            .conn
-            .lock()
-            .expect("conn lock")
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "server not serving"))?;
+        let conn = self.socket()?;
 
         let init = handler.initiate_handshake(peer_key)?;
         self.peer_addrs
@@ -764,7 +773,8 @@ impl Server {
         Ok(())
     }
 
-    /// Stop the read loop and maintenance thread.
+    /// Stop all readers and maintenance threads. New sends fail immediately.
+    /// Join the threads running [`serve`](Self::serve) before rebinding.
     pub fn close(&self) -> Result<()> {
         self.done.store(true, Ordering::SeqCst);
         self.alarm.ring();
@@ -775,6 +785,7 @@ impl Server {
             .expect("threads lock")
             .drain(..)
             .collect();
+        self.sockets.lock().expect("sockets lock").clear();
         for h in handles {
             let _ = h.join();
         }
@@ -788,14 +799,21 @@ fn catch_callback<T>(f: impl FnOnce() -> T) -> Option<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
-/// Sets its flag when dropped, however the scope holding it is left, and
-/// wakes the thread that watches it.
-struct StopOnDrop(Arc<AtomicBool>, Arc<Alarm>);
+/// Unregister exactly this reader, including on startup failure or unwind.
+struct StopOnDrop<'a> {
+    server: &'a Server,
+    conn: &'a Arc<UdpSocket>,
+    stop: Arc<AtomicBool>,
+}
 
-impl Drop for StopOnDrop {
+impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-        self.1.ring();
+        self.stop.store(true, Ordering::SeqCst);
+        self.server.alarm.ring();
+        let mut sockets = self.server.sockets.lock().expect("sockets lock");
+        if let Some(i) = sockets.iter().rposition(|s| Arc::ptr_eq(s, self.conn)) {
+            sockets.remove(i);
+        }
     }
 }
 
@@ -818,7 +836,7 @@ mod tests {
         let s2 = s.clone();
         thread::spawn(move || s2.serve(sock));
         // Let serve() install the socket.
-        while s.conn.lock().unwrap().is_none() {
+        while s.socket().is_err() {
             thread::sleep(Duration::from_millis(1));
         }
         (s, h, addr)
@@ -829,7 +847,7 @@ mod tests {
     fn idle_server(h: &Arc<Handler>) -> (Arc<Server>, Arc<UdpSocket>) {
         let s = Server::new(ServerConfig::default().handler(h.clone())).unwrap();
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
-        *s.conn.lock().unwrap() = Some(sock.clone());
+        s.sockets.lock().unwrap().push(sock.clone());
         (s, sock)
     }
 
@@ -1130,6 +1148,41 @@ mod tests {
         s.close().unwrap();
     }
 
+    #[test]
+    fn close_releases_udp_ports_and_disables_sends() {
+        let h = Handler::new(Config::default()).unwrap();
+        let peer = Handler::new(Config::default()).unwrap().public_key();
+        h.add_peer(peer);
+        let s = Server::new(ServerConfig::default().handler(h)).unwrap();
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+            let addr = sock.local_addr().unwrap();
+            let server = s.clone();
+            readers.push((addr, thread::spawn(move || server.serve(sock))));
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.threads.lock().unwrap().len() < readers.len() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let addr = readers[0].0;
+        s.peer_addrs.write().unwrap().insert(peer, addr);
+        s.close().unwrap();
+        assert_eq!(
+            s.connect(&peer, addr).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            s.send(b"msg", &peer).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        for (addr, reader) in readers {
+            reader.join().unwrap().unwrap();
+            UdpSocket::bind(addr).unwrap();
+        }
+    }
+
     /// However serve ends, its maintenance thread ends with it, rather than
     /// sending keepalives and handshakes for a server nobody reads for.
     #[test]
@@ -1156,6 +1209,8 @@ mod tests {
             .send_to(&c.initiate_handshake(&h.public_key()).unwrap(), saddr)
             .unwrap();
         assert!(serve.join().is_err(), "serve should have panicked");
+        assert!(s.socket().is_err());
+        UdpSocket::bind(saddr).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !s.threads.lock().unwrap()[0].is_finished() {
             assert!(
