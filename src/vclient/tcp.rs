@@ -15,6 +15,9 @@
 //! which [`Client::next_timer`](super::Client::next_timer) says when to do.
 
 mod snapshot;
+mod timers;
+
+use timers::{Registration, Timers};
 
 use crate::time::Instant;
 use crate::vtcp::ecn::IpEcn;
@@ -48,10 +51,9 @@ impl Alarm {
     fn arm(&self, _: Option<Instant>) {}
 }
 
-/// Longest the tick thread sleeps: the half-open and TIME-WAIT caps are
-/// checked when it wakes, not on a deadline of their own.
+/// Periodically release the weakly owned tick thread if its stack has gone.
 #[cfg(not(target_family = "wasm"))]
-const HOUSEKEEPING: Duration = Duration::from_millis(100);
+const HOUSEKEEPING: Duration = Duration::from_secs(5);
 
 /// 4-tuple identifying a connection from the client's point of view.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -76,6 +78,7 @@ pub(crate) struct ConnState {
     /// The stack's tick thread, woken when this connection's next timer
     /// comes due before it would otherwise look.
     alarm: Arc<Alarm>,
+    timers: Arc<Mutex<Timers>>,
     /// Packets on their way to `sink`, in the order the engine made them.
     /// See [`ConnState::queue`].
     outbox: Mutex<Outbox>,
@@ -94,9 +97,7 @@ pub(crate) struct ConnState {
     /// For a passively opened connection not yet accepted, what it has
     /// taken of its listener's [`UNACCEPTED_BYTES`] budget.
     charge: Mutex<Option<Charge>>,
-    /// When the tick first found the connection in TIME-WAIT: the oldest
-    /// go first once there are more than [`MAX_TIME_WAIT`].
-    time_wait_since: Mutex<Option<Instant>>,
+    registration: Mutex<Registration>,
 }
 
 /// A connection's packets waiting for the sink.
@@ -130,7 +131,8 @@ impl ConnState {
                 bytes: 0,
             })),
             pending_accept: Mutex::new(pending_accept),
-            time_wait_since: Mutex::new(None),
+            timers: stack.timers.clone(),
+            registration: Mutex::default(),
         })
     }
 
@@ -183,8 +185,8 @@ impl ConnState {
     /// reach the queue is then the order the engine made them in,
     /// whichever threads made them. Whatever made them may also have moved
     /// the connection's next timer, which the tick thread learns here.
-    fn queue(&self, conn: &Conn, segments: Vec<Vec<u8>>) {
-        self.alarm.arm(conn.next_deadline());
+    fn queue(self: &Arc<Self>, conn: &Conn, segments: Vec<Vec<u8>>) {
+        self.schedule(conn);
         if segments.is_empty() {
             return;
         }
@@ -247,7 +249,7 @@ impl ConnState {
 
     /// [`queue`](Self::queue) and [`flush`](Self::flush), for segments
     /// made where no other could be made at the same time.
-    fn wrap_and_send(&self, segments: Vec<Vec<u8>>) {
+    fn wrap_and_send(self: &Arc<Self>, segments: Vec<Vec<u8>>) {
         let conn = self.conn.lock().unwrap();
         self.queue(&conn, segments);
         drop(conn);
@@ -299,7 +301,7 @@ impl ConnState {
     }
 
     /// Send a RST, close, and wake anyone waiting on the connection.
-    fn abort(&self) {
+    fn abort(self: &Arc<Self>) {
         let mut conn = self.conn.lock().unwrap();
         let segs = conn.abort();
         self.queue(&conn, segs);
@@ -865,6 +867,7 @@ pub(crate) struct TcpStack {
     stop: Arc<Mutex<bool>>,
     /// Wakes the tick thread when a timer comes due.
     alarm: Arc<Alarm>,
+    timers: Arc<Mutex<Timers>>,
 }
 
 impl TcpStack {
@@ -892,6 +895,7 @@ impl TcpStack {
             fast_open_cache: Mutex::new(HashMap::new()),
             stop: Arc::new(Mutex::new(false)),
             alarm: Arc::new(Alarm::new()),
+            timers: Arc::default(),
         });
         // Tick thread: drive the timers of all connections as they come
         // due. Each connection arms the alarm with its next deadline as it
@@ -913,6 +917,9 @@ impl TcpStack {
                     let Some(stack) = weak.upgrade() else { return };
                     alarm.begin();
                     stack.tick_all();
+                    // Untouched streams did not re-arm the alarm. Include
+                    // their earliest deadline too, even after a skipped tick.
+                    alarm.arm(stack.next_deadline());
                 }
             });
         }
@@ -922,20 +929,7 @@ impl TcpStack {
     /// When [`tick_all`](Self::tick_all) next has something to do: the
     /// earliest connection timer, or a half-open connection's expiry.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let conns: Vec<Arc<ConnState>> = self.conns.lock().unwrap().values().cloned().collect();
-        conns
-            .iter()
-            .filter_map(|cs| {
-                let conn = cs.conn.lock().unwrap();
-                let expiry = (conn.state() == State::SynReceived)
-                    .then(|| cs.opened.checked_add(SYN_RECEIVED_TIMEOUT))
-                    .flatten();
-                match (conn.next_deadline(), expiry) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-            })
-            .min()
+        self.timers.lock().unwrap().next()
     }
 
     pub fn tick_all(&self) {
@@ -954,8 +948,13 @@ impl TcpStack {
     /// Run the timers, with `now` deciding which half-open connections have
     /// run out of time (the engine's own timers read the clock themselves).
     fn tick_at(&self, now: Instant) {
-        let conns: Vec<Arc<ConnState>> = self.conns.lock().unwrap().values().cloned().collect();
-        let mut time_wait = Vec::new();
+        let conns = {
+            let timers = self.timers.lock().unwrap();
+            if !timers.has_work(now) {
+                return;
+            }
+            timers.ready(now)
+        };
         for cs in conns {
             let mut conn = cs.conn.lock().unwrap();
             if conn.state() == State::SynReceived
@@ -979,7 +978,6 @@ impl TcpStack {
             let wake = before.wake(&conn);
             cs.queue(&conn, segs);
             let closed = conn.is_closed();
-            let state = conn.state();
             if closed && !ended {
                 // Retransmissions or keepalives went unanswered. Recorded
                 // under the conn lock, as `handle_inbound` records a reset:
@@ -995,19 +993,13 @@ impl TcpStack {
             }
             if closed {
                 self.forget(&cs);
-            } else if state == State::TimeWait {
-                let since = *cs.time_wait_since.lock().unwrap().get_or_insert(now);
-                time_wait.push((since, cs));
             }
         }
-        if time_wait.len() > MAX_TIME_WAIT {
-            time_wait.sort_by_key(|(since, _)| *since);
-            let excess = time_wait.len() - MAX_TIME_WAIT;
-            for (_, cs) in time_wait.drain(..excess) {
-                // Silently, as TIME-WAIT itself ends: the peer has closed.
-                let _ = cs.conn.lock().unwrap().abort();
-                self.forget(&cs);
-            }
+        let excess = self.timers.lock().unwrap().excess();
+        for cs in excess {
+            // Silently, as TIME-WAIT itself ends: the peer has closed.
+            let _ = cs.conn.lock().unwrap().abort();
+            self.forget(&cs);
         }
     }
 
@@ -1018,6 +1010,7 @@ impl TcpStack {
         if conns.get(&state.key).is_some_and(|c| Arc::ptr_eq(c, state)) {
             conns.remove(&state.key);
         }
+        state.retire();
         drop(conns);
         // A connection that never completed its handshake gives its
         // half-open slot back now, not whenever the last clone of it goes.
@@ -1572,7 +1565,11 @@ impl TcpStack {
         if self.check_open().is_err() {
             return false;
         }
-        conns.insert(key, state.clone());
+        // Schedule even a parked cookie with no SYN-ACK to send.
+        state.schedule(&state.conn.lock().unwrap());
+        if let Some(old) = conns.insert(key, state.clone()) {
+            old.retire();
+        }
         true
     }
 
@@ -1588,6 +1585,7 @@ impl TcpStack {
         }
         let conns: Vec<_> = self.conns.lock().unwrap().drain().collect();
         for (_, c) in conns {
+            c.retire();
             c.fail(io::ErrorKind::ConnectionAborted);
             c.abort();
         }
@@ -1997,6 +1995,34 @@ mod tests {
             &seg(flags::ACK, 1, 1).marshal(),
         );
         assert!(reply(elsewhere).is_empty());
+    }
+
+    #[test]
+    fn deadline_index_tracks_only_current_streams() {
+        let (stack, _out) = capturing_stack();
+        let _paused = stack.tick_lock.lock().unwrap();
+        let dial = |port| {
+            stack
+                .start_dial(US.into(), SocketAddr::from((PEER, port)))
+                .unwrap()
+        };
+        let first = dial(80);
+        let other = dial(81);
+        let deadline = other.conn.lock().unwrap().next_deadline().unwrap();
+        // Repeated notifications do not duplicate a timer.
+        for _ in 0..100 {
+            other.schedule(&other.conn.lock().unwrap());
+        }
+        stack.forget(&first);
+        first.abort();
+        assert_eq!(stack.next_deadline(), Some(deadline));
+        let due = stack.timers.lock().unwrap().ready(deadline);
+        assert_eq!(due.len(), 1);
+        assert!(Arc::ptr_eq(&due[0], &other));
+        other.abort();
+        stack.tick_at(Instant::now());
+        assert!(stack.conns.lock().unwrap().is_empty());
+        assert!(stack.next_deadline().is_none());
     }
 
     #[test]

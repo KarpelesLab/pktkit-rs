@@ -33,7 +33,7 @@ impl TcpConn {
         }
         let mut w = conn.snapshot_writer(MAGIC, Instant::now());
         w.put(&cs.opened);
-        w.put(&*cs.time_wait_since.lock().unwrap());
+        w.put(&cs.registration.lock().unwrap().time_wait_since);
         w.put(&cs.connected.load(Ordering::Acquire));
         let status: u8 = match *cs.error.lock().unwrap() {
             None => 0,
@@ -86,12 +86,11 @@ impl Client {
             remote_port: remote.port(),
         };
         let closed = conn.is_closed();
-        let deadline = conn.next_deadline();
         let stack = &self.tcp;
         let mut state = ConnState::new(key, conn, stack, None);
         let cs = Arc::get_mut(&mut state).unwrap();
         cs.opened = r.get()?;
-        *cs.time_wait_since.get_mut().unwrap() = r.get()?;
+        cs.registration.get_mut().unwrap().time_wait_since = r.get()?;
         *cs.connected.get_mut() = r.get()?;
         *cs.error.get_mut().unwrap() = match r.get::<u8>()? {
             0 => None,
@@ -114,7 +113,9 @@ impl Client {
                 return Err(io::ErrorKind::AddrInUse.into());
             }
             conns.insert(key, state.clone());
-            stack.alarm.arm(deadline);
+            state.schedule(&state.conn.lock().unwrap());
+        } else {
+            state.retire();
         }
         let stream = TcpConn::new(state);
         stream.set_read_timeout(read_timeout);
