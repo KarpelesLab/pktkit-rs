@@ -431,32 +431,10 @@ fn wrap_udp(src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, payload: &[u
     }
 }
 
-fn udp_header(src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
-    let udp_len = 8 + payload.len();
-    let mut udp = Vec::with_capacity(udp_len);
-    udp.extend_from_slice(&src_port.to_be_bytes());
-    udp.extend_from_slice(&dst_port.to_be_bytes());
-    udp.extend_from_slice(&(udp_len as u16).to_be_bytes());
-    udp.extend_from_slice(&[0, 0]); // checksum placeholder
-    udp.extend_from_slice(payload);
-    udp
-}
-
-fn udp_checksum(src: IpAddr, dst: IpAddr, udp: &[u8]) -> u16 {
-    let pseudo = checksum::pseudo_header_checksum(Protocol::UDP, src, dst, udp.len() as u16);
-    let body = !checksum::checksum(udp);
-    let cs = !checksum::combine_checksums(pseudo, body);
-    // RFC 768: a 0 checksum is transmitted as 0xFFFF.
-    if cs == 0 { 0xFFFF } else { cs }
-}
-
 fn wrap_udp_v4(src: Ipv4Addr, sp: u16, dst: Ipv4Addr, dp: u16, payload: &[u8]) -> Vec<u8> {
-    let mut udp = udp_header(sp, dp, payload);
-    let cs = udp_checksum(IpAddr::V4(src), IpAddr::V4(dst), &udp);
-    udp[6..8].copy_from_slice(&cs.to_be_bytes());
-
-    let total = 20 + udp.len();
-    let mut ip = vec![0u8; total];
+    let total = 20 + 8 + payload.len();
+    let mut ip = Vec::with_capacity(total);
+    ip.resize(20, 0);
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
     ip[4..6].copy_from_slice(&next_ipv4_id().to_be_bytes());
@@ -466,24 +444,21 @@ fn wrap_udp_v4(src: Ipv4Addr, sp: u16, dst: Ipv4Addr, dp: u16, payload: &[u8]) -
     ip[16..20].copy_from_slice(&dst.octets());
     let ipcs = checksum::checksum(&ip[..20]);
     ip[10..12].copy_from_slice(&ipcs.to_be_bytes());
-    ip[20..].copy_from_slice(&udp);
+    crate::build::append_udp(&mut ip, src.into(), dst.into(), sp, dp, payload);
     ip
 }
 
 fn wrap_udp_v6(src: Ipv6Addr, sp: u16, dst: Ipv6Addr, dp: u16, payload: &[u8]) -> Vec<u8> {
-    let mut udp = udp_header(sp, dp, payload);
-    let cs = udp_checksum(IpAddr::V6(src), IpAddr::V6(dst), &udp);
-    udp[6..8].copy_from_slice(&cs.to_be_bytes());
-
-    let total = 40 + udp.len();
-    let mut ip = vec![0u8; total];
+    let total = 40 + 8 + payload.len();
+    let mut ip = Vec::with_capacity(total);
+    ip.resize(40, 0);
     ip[0] = 0x60;
-    ip[4..6].copy_from_slice(&(udp.len() as u16).to_be_bytes());
+    ip[4..6].copy_from_slice(&((total - 40) as u16).to_be_bytes());
     ip[6] = Protocol::UDP.as_u8();
     ip[7] = 64;
     ip[8..24].copy_from_slice(&src.octets());
     ip[24..40].copy_from_slice(&dst.octets());
-    ip[40..].copy_from_slice(&udp);
+    crate::build::append_udp(&mut ip, src.into(), dst.into(), sp, dp, payload);
     ip
 }
 
@@ -509,6 +484,26 @@ mod tests {
         let pseudo = checksum::pseudo_header_checksum(Protocol::UDP, src, dst, udp.len() as u16);
         let body = !checksum::checksum(udp);
         assert_eq!(checksum::combine_checksums(pseudo, body), 0xFFFF);
+    }
+
+    #[test]
+    fn udp_in_ip_matches_standalone_datagram() {
+        for (src, dst, header) in [("10.0.0.1", "10.0.0.2", 20), ("fd00::1", "fd00::2", 40)] {
+            let (src, dst) = (src.parse().unwrap(), dst.parse().unwrap());
+            for n in [0, 1, 1401, if header == 20 { 65507 } else { 65527 }] {
+                let data = vec![0xa5; n];
+                let packet = wrap_udp(src, 1234, dst, 53, &data);
+                assert_eq!(packet.len(), header + 8 + n);
+                assert_eq!(
+                    &packet[header..],
+                    crate::build::build_udp(src, dst, 1234, 53, &data)
+                );
+                assert_eq!(
+                    Packet::from_slice(&packet).verify_transport_checksum(),
+                    Some(true)
+                );
+            }
+        }
     }
 
     #[test]

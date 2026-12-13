@@ -203,19 +203,33 @@ pub fn try_build_udp(
     payload: &[u8],
 ) -> Result<Vec<u8>> {
     check_transport(src, dst, 8, payload.len())?;
+    let mut v = Vec::with_capacity(8 + payload.len());
+    append_udp(&mut v, src, dst, src_port, dst_port, payload);
+    Ok(v)
+}
+
+/// Append a validated datagram directly after any IP header already in
+/// the buffer, without copying the payload through a second allocation.
+pub(crate) fn append_udp(
+    v: &mut Vec<u8>,
+    src: IpAddr,
+    dst: IpAddr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) {
     let len = 8 + payload.len();
-    let mut v = Vec::with_capacity(len);
+    let start = v.len();
     v.extend_from_slice(&src_port.to_be_bytes());
     v.extend_from_slice(&dst_port.to_be_bytes());
     v.extend_from_slice(&(len as u16).to_be_bytes());
     v.extend_from_slice(&[0, 0]); // checksum placeholder
     v.extend_from_slice(payload);
-    let sum = transport_checksum(Protocol::UDP, src, dst, &v);
+    let sum = transport_checksum(Protocol::UDP, src, dst, &v[start..]);
     // RFC 768: a computed checksum of zero is transmitted as all ones, since
     // zero means "no checksum" on the wire.
     let sum = if sum == 0 { 0xFFFF } else { sum };
-    v[6..8].copy_from_slice(&sum.to_be_bytes());
-    Ok(v)
+    v[start + 6..start + 8].copy_from_slice(&sum.to_be_bytes());
 }
 
 /// Build a TCP segment with its checksum computed.
