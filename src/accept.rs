@@ -20,6 +20,19 @@ use std::sync::Arc;
 /// the contract used by [`serve`].
 pub type Cleanup = Box<dyn FnOnce() -> Result<()> + Send>;
 
+/// Attachments with no disconnect signal live until their accept loop
+/// exits. Invoke their callbacks even when a connector does not use RAII.
+#[derive(Default)]
+struct Attachments(Vec<Cleanup>);
+
+impl Drop for Attachments {
+    fn drop(&mut self) {
+        for cleanup in self.0.drain(..) {
+            let _ = cleanup();
+        }
+    }
+}
+
 /// Produces [`L2Device`]s, typically by accepting incoming network connections.
 ///
 /// Implemented by the `qemu` feature's `Listener` and similar.
@@ -60,8 +73,8 @@ pub trait DoneSignal {
 /// Accept loop: receive devices from `acceptor` and attach each one to
 /// `connector`. If a device offers a [`DoneSignal`] (see
 /// [`L2Device::done_signal`]), its cleanup is invoked automatically when the
-/// remote end disconnects; any other device stays attached for as long as
-/// the connector keeps it.
+/// remote end disconnects, even if the loop has already exited. Devices
+/// without a signal (all devices on Wasm) are detached when the loop exits.
 ///
 /// Blocks until the acceptor returns an error that retrying cannot cure.
 /// One that can -- out of file descriptors or memory, a peer that gave up
@@ -70,6 +83,7 @@ pub trait DoneSignal {
 /// that passes when a peer leaves.
 pub fn serve(acceptor: &dyn L2Acceptor, connector: &dyn L2Connector) -> Result<()> {
     let mut backoff = Backoff::default();
+    let mut attachments = Attachments::default();
     loop {
         let dev = match acceptor.accept_l2() {
             Ok(dev) => dev,
@@ -95,9 +109,7 @@ pub fn serve(acceptor: &dyn L2Acceptor, connector: &dyn L2Connector) -> Result<(
             continue;
         }
 
-        // Nothing will say when this device goes away, so it stays attached
-        // until the connector itself is dropped.
-        std::mem::forget(cleanup);
+        attachments.0.push(cleanup);
     }
 }
 
@@ -113,6 +125,7 @@ where
     A: L2AcceptorWithDone + ?Sized,
 {
     let mut backoff = Backoff::default();
+    let mut attachments = Attachments::default();
     loop {
         let (dev, done) = match acceptor.accept_l2_with_done() {
             Ok(accepted) => accepted,
@@ -133,7 +146,7 @@ where
         if let Some(done) = done {
             detach_when(&*dev, cleanup, move || done.wait());
         } else {
-            std::mem::forget(cleanup);
+            attachments.0.push(cleanup);
         }
     }
 }
@@ -404,6 +417,47 @@ mod tests {
                 .unwrap()
                 .pop()
                 .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn unsignalled_attachments_live_until_the_loop_exits() {
+        struct Source(Queue, Arc<AtomicUsize>);
+        impl L2Acceptor for Source {
+            fn accept_l2(&self) -> Result<Arc<dyn L2Device>> {
+                // The previous device must still be attached during the
+                // next accept, even the one that ends the loop.
+                assert_eq!(
+                    self.0.0.lock().unwrap().len() + self.1.load(Ordering::SeqCst),
+                    2
+                );
+                self.0.accept_l2()
+            }
+        }
+        impl L2AcceptorWithDone for Source {
+            fn accept_l2_with_done(
+                &self,
+            ) -> Result<(Arc<dyn L2Device>, Option<Box<dyn Done + Send>>)> {
+                self.accept_l2().map(|dev| (dev, None))
+            }
+        }
+        for explicit in [false, true] {
+            let devices: Vec<Arc<dyn L2Device>> = (0..2)
+                .map(|_| Arc::new(crate::PipeL2::new(MacAddr::zero())) as Arc<dyn L2Device>)
+                .collect();
+            let active = Arc::new(AtomicUsize::new(0));
+            let source = Source(Queue(Mutex::new(devices)), active.clone());
+            let (tx, rx) = mpsc::channel();
+            let connector = Attached(active.clone(), tx);
+            let err = if explicit {
+                serve_with_done(&source, &connector)
+            } else {
+                serve(&source, &connector)
+            }
+            .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(rx.try_iter().count(), 2);
         }
     }
 
