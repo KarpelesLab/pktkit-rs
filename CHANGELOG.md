@@ -6,6 +6,55 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+## [0.1.13](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.12...v0.1.13) - 2026-12-13
+
+### Added
+
+- *(nat)* serve bounded chunked and pipelined UPnP requests over persistent TCP
+- *(iface)* expose local addresses and reachable routes through L3 devices
+
+### Fixed
+
+- *(build)* reject oversized packets and add checked constructors
+- *(ipv6)* reject incomplete transport payloads and zero UDP checksums
+- *(pcap)* report flush failures and count failed transmissions as drops
+- *(hub)* account for egress errors and partial floods
+- *(accept)* retain unsignalled cleanup callbacks until the accept loop exits
+- *(l2adapter)* resolve dual-stack neighbours using all local addresses
+- *(l3hub)* route every advertised prefix and preserve shared gateway identity
+- *(hub)* release routing locks before dropping detached devices
+- *(qemu)* preserve existing files and sockets on bind
+
+### Other
+
+- Check feature combinations, dependency trees and independent peers in CI
+- Explain network configuration, supported platforms and integration limits
+- Test both WireGuard handshake roles and transport against an isolated wireguard-go peer
+- Preserve Fast Open admission and retire superseded TCP tuples across restore
+- Support Windows Wintun and TAP-Windows6 with interruptible packet I/O
+- Offer authenticated HTTPS over virtual TCP with explicit DER roots and request deadlines
+- Document VM snapshot ownership and exercise one-sided TCP migration
+- *(devices)* add opt-in zero-copy NIC and kernel TUN lifecycle checks
+- Allow TCP clients and slirp to set IPv4 DF for path MTU discovery
+- Authenticate and encrypt OpenVPN control traffic including stateless resets
+- Allow DNS lookups and truncated-answer TCP retries to stay on the virtual network
+- Resume vclient TCP handles without a new handshake and migrate mid-transfer in Wasm
+- *(checksum)* demonstrate combining raw pseudo-header and transport sums
+- Exercise TLS, pushed config and authenticated V2 data with a real OpenVPN client
+- Save and restore vtcp flows with retransmission, congestion and relative timer state
+- Keep virtual TCP timers running after a panic in a snapshot callback
+- Negotiate P_DATA_V2 peer IDs and ChaCha20-Poly1305 in OpenVPN
+- Allow snapshots to pause virtual TCP timer processing without blocking reentrant handlers
+- Support simultaneous IPv4 and IPv6 client addresses, listeners and outbound dials
+- Support subnet topology, routes, DNS and split OpenVPN push replies
+- Advertise all WireGuard allowed prefixes and OpenVPN iroutes through L3 devices
+- Scope virtual client documentation to available APIs and wire in the TCP snapshot module
+- Make TUN/TAP descriptor I/O interruptible during shutdown
+- Document native-only VPN APIs without broken Wasm links
+- Keep standalone feature builds warning-free and isolate optional HTTPS dependencies
+- Match virtual TCP and UDP flows by both endpoint addresses and ports
+- Cancel WireGuard retries on handler reset and release serving sockets on exit
+
 ## [0.1.12](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.11...v0.1.12) - 2026-11-20
 
 ### Added
