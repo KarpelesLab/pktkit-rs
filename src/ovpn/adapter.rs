@@ -424,6 +424,7 @@ struct PeerL3Device {
     key: PeerKey,
     handler: Mutex<Option<L3Handler>>,
     addr: Mutex<IpPrefix>,
+    routes: crate::RouteChanges,
     /// The tunnel address pushed to the client: a source its packets may
     /// carry.
     client_ip: IpAddr,
@@ -444,6 +445,7 @@ impl PeerL3Device {
             key,
             handler: Mutex::new(None),
             addr: Mutex::new(addr),
+            routes: crate::RouteChanges::default(),
             client_ip: addr.addr(),
             iroutes,
         })
@@ -512,8 +514,16 @@ impl L3Device for PeerL3Device {
         self.iroutes.iter().copied().for_each(f);
     }
 
+    fn route_changes(&self) -> Option<&crate::RouteChanges> {
+        Some(&self.routes)
+    }
+
     fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
-        *self.addr.lock().unwrap() = prefix;
+        let mut addr = self.addr.lock().unwrap();
+        if *addr != prefix {
+            *addr = prefix;
+            self.routes.changed();
+        }
         Ok(())
     }
 

@@ -359,6 +359,10 @@ impl L3Device for TapL3 {
         self.inner.for_each_route(f);
     }
 
+    fn route_changes(&self) -> Option<&crate::RouteChanges> {
+        self.inner.route_changes()
+    }
+
     fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
         self.inner.set_addr(prefix)
     }

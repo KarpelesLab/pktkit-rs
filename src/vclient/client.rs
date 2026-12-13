@@ -113,6 +113,7 @@ pub struct Client {
     /// Shared with the listeners bound to the client's own address, so that
     /// they report it as it is now, not as it was when they were opened.
     addr: Arc<Mutex<IpPrefix>>,
+    routes: crate::RouteChanges,
     secondary: Option<IpPrefix>,
     pub(super) tcp: Arc<TcpStack>,
     udp: Arc<UdpStack>,
@@ -164,6 +165,7 @@ impl Client {
             cfg: Mutex::new(cfg),
             handler,
             addr: Arc::new(Mutex::new(addr)),
+            routes: crate::RouteChanges::default(),
             tcp,
             udp,
             defrag: Mutex::new(Reassembler::default()),
@@ -352,8 +354,15 @@ impl L3Device for Client {
             f(other);
         }
     }
+    fn route_changes(&self) -> Option<&crate::RouteChanges> {
+        Some(&self.routes)
+    }
     fn set_addr(&self, p: IpPrefix) -> Result<()> {
-        *self.addr.lock().unwrap() = p;
+        let mut addr = self.addr.lock().unwrap();
+        if *addr != p {
+            *addr = p;
+            self.routes.changed();
+        }
         Ok(())
     }
     /// Close the client: every connection is reset, listeners and UDP
@@ -475,6 +484,44 @@ mod tests {
             accepted.read(&mut [0; 4]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn indexed_routes_follow_a_change_of_primary_family() {
+        use crate::{L3Hub, PipeL3, Protocol, build::build_ipv6};
+        let client = Client::new(
+            ClientConfig::default()
+                .prefix("192.0.2.1/24".parse().unwrap())
+                .secondary_prefix("2001:db8:1::1/64".parse().unwrap()),
+        );
+        let hub = Arc::new(L3Hub::new());
+        let src = Arc::new(PipeL3::new("fd00::1/64".parse().unwrap()));
+        let _ports = [
+            hub.connect(src.clone()),
+            hub.connect(client.clone()),
+            hub.connect(PipeL3::new(IpPrefix::default())),
+            hub.connect(PipeL3::new(IpPrefix::default())),
+        ];
+        let send = |dst: &str| {
+            let bytes = build_ipv6(
+                "fd00::1".parse().unwrap(),
+                dst.parse().unwrap(),
+                Protocol::UDP,
+                64,
+                &[0; 8],
+            );
+            src.inject(Packet::from_slice(&bytes)).unwrap();
+        };
+        send("2001:db8:1::1");
+        assert_eq!(hub.stats().forwarded, 1);
+        client
+            .set_addr("2001:db8:2::1/64".parse().unwrap())
+            .unwrap();
+        send("2001:db8:1::1");
+        assert_eq!(hub.stats().dropped, 1);
+        send("2001:db8:2::1");
+        assert_eq!(hub.stats().forwarded, 2);
     }
 
     #[cfg(not(target_family = "wasm"))]

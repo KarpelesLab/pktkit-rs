@@ -142,6 +142,7 @@ pub(crate) struct PeerL3Device {
     key: NoisePublicKey,
     handler: Mutex<Option<L3Handler>>,
     addr: Mutex<IpPrefix>,
+    routes: crate::RouteChanges,
     /// The sources the peer may send from; `None` if it was given none.
     allowed: RwLock<Option<Arc<[IpPrefix]>>>,
     /// Whether a peer given no allowed IPs is refused everything.
@@ -180,6 +181,7 @@ impl PeerL3Device {
             key,
             handler: Mutex::new(None),
             addr: Mutex::new(fallback_addr),
+            routes: crate::RouteChanges::default(),
             allowed: RwLock::new(None),
             strict,
             fallback_addr,
@@ -198,7 +200,11 @@ impl PeerL3Device {
         };
         let mut list = self.allowed.write().expect("allowed lock");
         *list = allowed.map(Arc::from);
-        *self.addr.lock().expect("addr lock") = addr;
+        let mut local = self.addr.lock().expect("addr lock");
+        *local = addr;
+        // Secondary networks may have changed even if the first address
+        // stayed the same.
+        self.routes.changed();
     }
 
     /// Whether the peer may send `data`: its source must be in the peer's
@@ -279,8 +285,16 @@ impl L3Device for PeerL3Device {
         routes.iter().copied().for_each(f);
     }
 
+    fn route_changes(&self) -> Option<&crate::RouteChanges> {
+        Some(&self.routes)
+    }
+
     fn set_addr(&self, p: IpPrefix) -> Result<()> {
-        *self.addr.lock().expect("addr lock") = p;
+        let mut addr = self.addr.lock().expect("addr lock");
+        if *addr != p {
+            *addr = p;
+            self.routes.changed();
+        }
         Ok(())
     }
 
@@ -732,6 +746,7 @@ mod tests {
             key: NoisePublicKey([1; 32]),
             handler: Mutex::new(None),
             addr: Mutex::new("10.0.0.1/24".parse().unwrap()),
+            routes: crate::RouteChanges::default(),
             allowed: RwLock::new(None),
             strict: false,
             fallback_addr: "10.0.0.1/24".parse().unwrap(),
@@ -1197,6 +1212,44 @@ mod tests {
         // Removing the peer forgets them.
         a.remove_peer(&p);
         assert_eq!(a.allowed_ips(&p), None);
+    }
+
+    #[test]
+    fn a_hub_refreshes_secondary_allowed_ips_on_a_live_peer() {
+        use crate::PipeL3;
+        let (a, devs, _) = capture_adapter(|c| c);
+        let p = NoisePublicKey([1; 32]);
+        a.add_peer(p);
+        a.set_allowed_ips(&p, prefixes(&["10.0.0.2/32", "192.168.5.0/24"]));
+        a.on_peer_connected(p);
+        let peer = devs.lock().unwrap()[0].clone();
+        let hub = Arc::new(L3Hub::new());
+        let src = Arc::new(PipeL3::new("10.0.0.1/32".parse().unwrap()));
+        let _ports = [
+            hub.connect(src.clone()),
+            hub.connect_arc(peer.clone()),
+            hub.connect(PipeL3::new(IpPrefix::default())),
+            hub.connect(PipeL3::new(IpPrefix::default())),
+        ];
+        // The peer has no endpoint, so a TX drop records an attempted
+        // delivery to it. A route miss never calls the peer at all.
+        let send = |dst: &str| {
+            let bytes = crate::build::build_ipv4(
+                "10.0.0.1".parse().unwrap(),
+                dst.parse().unwrap(),
+                crate::Protocol::UDP,
+                64,
+                &[0; 8],
+            );
+            src.inject(Packet::from_slice(&bytes)).unwrap();
+            peer.stats().unwrap().snapshot().tx_dropped
+        };
+        assert_eq!(send("192.168.5.1"), 1);
+        a.set_allowed_ips(&p, prefixes(&["10.0.0.2/32", "192.168.6.0/24"]));
+        assert_eq!(send("192.168.5.1"), 1);
+        assert_eq!(send("192.168.6.1"), 2);
+        a.set_allowed_ips(&p, Vec::new());
+        assert_eq!(send("10.0.0.2"), 2);
     }
 
     #[test]
