@@ -26,9 +26,10 @@ fn next_port_id() -> u64 {
 
 /// A routing hub that forwards IP packets between connected devices.
 ///
-/// Each device's [`addr`](L3Device::addr) is both its own address and the
-/// network it is on. A unicast packet goes to exactly one device, chosen by
-/// its destination:
+/// Devices advertise their [local addresses](L3Device::for_each_addr)
+/// and [routes](L3Device::for_each_route). By default [`addr`](L3Device::addr)
+/// is both the device's own address and the network it is on. A unicast
+/// packet goes to exactly one device, chosen by its destination:
 ///
 /// 1. The device whose own address it is gets it, whatever prefixes other
 ///    devices have. Several hosts can share one subnet this way, each
@@ -44,8 +45,9 @@ fn next_port_id() -> u64 {
 ///    for what nobody here owns.
 /// 4. If no prefix contains the destination, the default route.
 ///
-/// A device with no address owns nothing: its unspecified `0.0.0.0/0`
-/// would otherwise match every destination. A packet is never sent back to
+/// The unspecified `0.0.0.0/0` or `::/0` of an unconfigured device is
+/// ignored. A device explicitly advertising either as a route matches its
+/// entire address family. A packet is never sent back to
 /// the device it came from: one that would be, or that has nowhere to go
 /// (no default route set), is dropped, and [`stats`](Self::stats) is where
 /// that shows up.
@@ -135,17 +137,33 @@ impl L3Hub {
     /// the address. A packet the default route sent itself is never handed
     /// back to it, but dropped.
     ///
-    /// `dev` must already be attached via [`connect`](Self::connect) or
-    /// [`connect_arc`](Self::connect_arc); otherwise nothing changes. A later
-    /// call replaces the default route, and detaching the device clears it.
-    pub fn set_default_route(&self, dev: &Arc<dyn L3Device>) {
+    /// Returns `true` if the device was attached via [`connect`](Self::connect)
+    /// or [`connect_arc`](Self::connect_arc). Otherwise returns `false` and
+    /// leaves the default unchanged. A later successful call replaces the
+    /// default, and detaching the device clears it. For a device connected
+    /// by value, use [`set_default_route_port`](Self::set_default_route_port).
+    pub fn set_default_route(&self, dev: &Arc<dyn L3Device>) -> bool {
+        let identity = dev.device_identity();
         let ports = self.ports.read().unwrap();
         for p in ports.iter() {
-            if Arc::ptr_eq(&p.dev, dev) {
+            if p.dev.device_identity() == identity {
                 *self.default_route.lock().unwrap() = Some(p.id);
-                return;
+                return true;
             }
         }
+        false
+    }
+
+    /// Set the [default route](Self::set_default_route) by port handle.
+    /// Returns `false` without changing the route if the port has detached
+    /// or belongs to another hub.
+    pub fn set_default_route_port(&self, handle: &L3HubHandle) -> bool {
+        let ports = self.ports.read().unwrap();
+        if !ports.iter().any(|p| p.id == handle.id) {
+            return false;
+        }
+        *self.default_route.lock().unwrap() = Some(handle.id);
+        true
     }
 
     /// Check the source address of what arrives on a port: strict unicast
@@ -268,7 +286,7 @@ impl L3Hub {
 
         let out = match Self::select(&ports, source_id, dst) {
             Route::Port(p) => Some(p),
-            Route::Default => {
+            Route::SenderNetwork | Route::Default => {
                 // Copied out rather than matched on the guard: the send below
                 // may re-enter this hub, which would then deadlock on the lock.
                 let default_route = *self.default_route.lock().unwrap();
@@ -303,16 +321,27 @@ impl L3Hub {
         let mut best: Option<(u8, &Arc<Port>)> = None;
         let mut sender_side = false;
         for p in ports {
-            let prefix = p.dev.addr();
-            if !prefix.is_valid() || !prefix.contains(dst) {
+            let mut longest = None;
+            let mut exact = false;
+            p.dev.for_each_route(&mut |prefix| {
+                if prefix.contains(dst) {
+                    longest = longest.max(Some(prefix.bits()));
+                    exact |= prefix.addr() == dst;
+                }
+            });
+            let Some(bits) = longest else {
                 continue;
+            };
+            if exact {
+                // A routed network can have the destination as its base
+                // address. Only an actual local address takes precedence.
+                let mut local = false;
+                p.dev
+                    .for_each_addr(&mut |prefix| local |= prefix.addr() == dst);
+                if local {
+                    return Route::Port(p);
+                }
             }
-            if prefix.addr() == dst {
-                // The sender's own address included: that is dropped, not
-                // sent on to some network that also contains it.
-                return Route::Port(p);
-            }
-            let bits = prefix.bits();
             match best {
                 Some((b, _)) if b > bits => continue,
                 Some((b, _)) if b == bits => {}
@@ -326,7 +355,7 @@ impl L3Hub {
             sender_side |= p.id == source_id;
         }
         match best {
-            Some(_) if sender_side => Route::Default,
+            Some(_) if sender_side => Route::SenderNetwork,
             Some((_, p)) => Route::Port(p),
             None => Route::Default,
         }
@@ -342,34 +371,10 @@ impl L3Hub {
         if link_scoped {
             return true;
         }
-        // The longest prefix containing `src`, and whether `from`'s is
-        // among those that long.
-        let mut best: Option<u8> = None;
-        let mut from_best = false;
-        for p in ports {
-            let prefix = p.dev.addr();
-            if !prefix.is_valid() || !prefix.contains(src) {
-                continue;
-            }
-            if prefix.addr() == src {
-                return p.id == from;
-            }
-            let bits = prefix.bits();
-            match best {
-                Some(b) if b > bits => continue,
-                Some(b) if b == bits => {}
-                _ => {
-                    best = Some(bits);
-                    from_best = false;
-                }
-            }
-            from_best |= p.id == from;
-        }
-        match best {
-            // Nobody's own address (an owner returned above), but inside
-            // a network: that network's.
-            Some(_) => from_best,
-            None => *self.default_route.lock().unwrap() == Some(from),
+        match Self::select(ports, from, src) {
+            Route::Port(p) => p.id == from,
+            Route::SenderNetwork => true,
+            Route::Default => *self.default_route.lock().unwrap() == Some(from),
         }
     }
 
@@ -420,6 +425,7 @@ impl L3Hub {
 
 enum Route<'a> {
     Port(&'a Arc<Port>),
+    SenderNetwork,
     Default,
 }
 
@@ -473,6 +479,8 @@ mod tests {
     struct Sink {
         inner: Arc<Mutex<Vec<Vec<u8>>>>,
         prefix: Arc<Mutex<IpPrefix>>,
+        secondary: Option<IpPrefix>,
+        routes: Vec<IpPrefix>,
     }
     impl L3Device for Sink {
         fn set_handler(&self, _h: L3Handler) {}
@@ -482,6 +490,19 @@ mod tests {
         }
         fn addr(&self) -> IpPrefix {
             *self.prefix.lock().unwrap()
+        }
+        fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+            let primary = self.addr();
+            if primary.is_valid() {
+                f(primary);
+            }
+            if let Some(secondary) = self.secondary {
+                f(secondary);
+            }
+        }
+        fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+            self.for_each_addr(f);
+            self.routes.iter().copied().for_each(f);
         }
         fn set_addr(&self, p: IpPrefix) -> Result<()> {
             *self.prefix.lock().unwrap() = p;
@@ -565,6 +586,59 @@ mod tests {
 
     fn count(s: &Sink) -> usize {
         s.inner.lock().unwrap().len()
+    }
+
+    #[test]
+    fn default_route_accepts_a_shared_device_or_port_handle() {
+        let hub = Arc::new(L3Hub::new());
+        let source = hub.connect(sink("10.0.0.1/24"));
+        let gateway = sink("172.16.0.1/16");
+        let dev: Arc<dyn L3Device> = Arc::new(gateway.clone());
+        assert!(!hub.set_default_route(&dev));
+        let port = hub.connect(dev.clone());
+        assert!(hub.set_default_route(&dev));
+        let buf = v4([10, 0, 0, 1], [8, 8, 8, 8]);
+        hub.route(Packet::from_slice(&buf), source.id);
+        assert_eq!(count(&gateway), 1);
+        let other = sink("192.168.0.1/24");
+        let second = hub.connect(other.clone());
+        assert!(hub.set_default_route_port(&second));
+        assert!(!L3Hub::new().set_default_route_port(&second));
+        port.close();
+        assert!(!hub.set_default_route(&dev));
+        assert!(!hub.set_default_route_port(&port));
+        hub.route(Packet::from_slice(&buf), source.id);
+        assert_eq!(count(&other), 1);
+    }
+
+    #[test]
+    fn all_routes_participate_in_forward_and_reverse_lookup() {
+        let hub = Arc::new(L3Hub::new());
+        let dst = sink("192.168.0.1/24");
+        let hd = hub.connect(dst.clone());
+        let mut gateway = sink("fd00::1/64");
+        gateway.secondary = Some("10.1.0.1/8".parse().unwrap());
+        gateway.routes = vec!["172.16.0.0/16".parse().unwrap(), IpPrefix::default()];
+        let hg = hub.connect(Arc::new(gateway.clone()));
+        let narrow = sink("10.1.0.2/24");
+        let _hn = hub.connect(narrow.clone());
+        let narrower = sink("172.16.0.1/24");
+        let _hn2 = hub.connect(narrower.clone());
+        let host = [192, 168, 0, 1];
+        hub.set_strict_rpf(&hg, true);
+        for ip in [[10, 1, 0, 1], [172, 16, 1, 9], [8, 8, 8, 8]] {
+            hub.route(Packet::from_slice(&v4(host, ip)), hd.id);
+            hub.route(Packet::from_slice(&v4(ip, host)), hg.id);
+        }
+        assert_eq!((count(&gateway), count(&dst)), (3, 3));
+        // The base address of a routed prefix is not a local address.
+        for ip in [[10, 1, 0, 3], [172, 16, 0, 0]] {
+            hub.route(Packet::from_slice(&v4(host, ip)), hd.id);
+            hub.route(Packet::from_slice(&v4(ip, host)), hg.id);
+        }
+        assert_eq!((count(&narrow), count(&narrower)), (1, 1));
+        assert_eq!(count(&dst), 3);
+        assert_eq!(hub.stats().dropped, 2);
     }
 
     #[test]
