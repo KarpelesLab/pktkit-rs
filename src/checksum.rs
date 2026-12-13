@@ -9,23 +9,30 @@ use std::net::IpAddr;
 /// assert_eq!(checksum(&[]), 0xFFFF);
 /// ```
 pub fn checksum(data: &[u8]) -> u16 {
-    // 64 bits so no buffer can overflow it: a u32 fills after 64 Ki words
-    // of 0xFFFF, a mere 128 KiB (a GSO super-packet, say).
-    let mut sum: u64 = 0;
-    let n = data.len();
-    let mut i = 0;
-    // Word-aligned tight loop.
-    while i + 1 < n {
-        sum += ((data[i] as u64) << 8) | (data[i + 1] as u64);
-        i += 2;
+    // Small headers cost less without setting up the bulk loop.
+    if data.len() < 64 {
+        return !fold(word_sum(data));
     }
-    if n & 1 != 0 {
-        sum += (data[n - 1] as u64) << 8;
+    // End-around carry makes the high and low halves of a u32 worth
+    // the same. Sum in native order so the loop can vectorize, then
+    // byte-swap just once on little-endian machines (RFC 1071 §2).
+    let (words, tail) = data.as_chunks::<4>();
+    let mut sum = 0u64;
+    // Even all-ones words fit comfortably between folds, regardless of
+    // the size of the original slice.
+    for part in words.chunks(1 << 20) {
+        for word in part {
+            sum += u64::from(u32::from_ne_bytes(*word));
+        }
+        sum = (sum & 0xffff_ffff) + (sum >> 32);
     }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !sum as u16
+    let end = match *tail {
+        [a, b, c] => [a, b, c, 0],
+        [a, b] => [a, b, 0, 0],
+        [a] => [a, 0, 0, 0],
+        _ => [0; 4],
+    };
+    !fold(sum + u64::from(u32::from_ne_bytes(end))).to_be()
 }
 
 /// Add two 16-bit one's-complement sums with end-around carry.
@@ -175,7 +182,7 @@ pub fn incremental_update_udp(old_checksum: u16, old: &[u8], new: &[u8]) -> u16 
     }
 }
 
-// The sums below are u64 for the reason given in `checksum`.
+// A 32-bit sum would overflow on a 128 KiB buffer of all ones.
 
 /// Sum the 16-bit words of `data`, padding an odd tail byte on the right.
 fn word_sum(data: &[u8]) -> u64 {
@@ -365,6 +372,20 @@ mod tests {
         let there = incremental_update_udp(0xFFFF, &pdu[0..2], &[0x56, 0x78]);
         assert_eq!(there, incremental_update(0xFFFF, &pdu[0..2], &[0x56, 0x78]));
         assert_eq!(incremental_update_udp(0, &pdu[0..2], &[0x56, 0x78]), 0);
+    }
+
+    #[test]
+    fn bulk_checksum_matches_network_order_words() {
+        let data: Vec<u8> = (0..4104).map(|i| (i * 37 + i / 13) as u8).collect();
+        for offset in 0..8 {
+            for len in (0..=132).chain(1496..=1504).chain(4092..=4096) {
+                let bytes = &data[offset..offset + len];
+                assert_eq!(checksum(bytes), !fold(word_sum(bytes)), "{offset}, {len}");
+            }
+        }
+        // Carry through a bulk fold followed by both a word and a tail.
+        let bytes = vec![0xff; (4 << 20) + 7];
+        assert_eq!(checksum(&bytes), 0x00ff);
     }
 
     #[test]
