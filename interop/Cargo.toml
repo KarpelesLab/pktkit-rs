@@ -11,6 +11,13 @@ description = "Interoperability tests of pktkit's TCP engine against a real Linu
 [workspace]
 members = [".", "agent"]
 
+[features]
+wireguard = ["pktkit/wg"]
+
+[[test]]
+name = "wireguard"
+required-features = ["wireguard"]
+
 [dependencies.pktkit]
 path = ".."
 features = ["qemu", "impair", "pcap", "vclient", "slirp", "l2adapter"]

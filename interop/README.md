@@ -1,4 +1,21 @@
-# Interoperability tests: vtcp against Linux
+# Interoperability tests
+
+## WireGuard against wireguard-go
+
+From the repository root, with Go 1.23.1 or later on `PATH`, run
+
+```sh
+cargo test --manifest-path interop/Cargo.toml --features wireguard --test wireguard
+```
+
+The opt-in test launches the pinned wireguard-go peer in [wireguard/](wireguard/)
+and pktkit's `wg::Handler` exchanges a handshake and encrypted IP packets
+with it. Each side initiates once. The second run includes a preshared key.
+Both sides check the decrypted packet byte for byte. Go may download modules
+on the first run. The exchange uses pipes, an in-memory bind and a channel
+TUN. It needs no root privileges, kernel module or QEMU guest.
+
+## vtcp against Linux
 
 Unit tests pit vtcp against itself, which proves it self-consistent and
 nothing more. This suite runs it against the Linux kernel's TCP: a real
@@ -19,7 +36,7 @@ virtio console and drives the kernel's TCP with plain sockets, reporting
 `TCP_INFO` back. Both ends check every byte of every transfer against a
 seeded stream (`src/pattern.rs`).
 
-## Running
+### Running
 
 Needs QEMU (`qemu-system-aarch64` or `qemu-system-x86_64`), `curl`, `tar`
 and `gzip`, and the Rust target for the guest:
@@ -65,7 +82,7 @@ every test with `--keep-pcaps`, captured at the vclient.
   `tcp_ecn = 3` (AccECN) only from 7.0: 6.18 has the code but caps the
   sysctl at 2, so the AccECN tests skip on `lts`.
 
-## What is tested
+### What is tested
 
 Each test runs with the guest's defaults (plus Fast Open on, and buffers
 sized for the fast link), and a fresh vclient.
