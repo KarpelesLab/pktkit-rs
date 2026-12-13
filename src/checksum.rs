@@ -28,7 +28,7 @@ pub fn checksum(data: &[u8]) -> u16 {
     !sum as u16
 }
 
-/// Fold two complemented Internet checksums into a single combined value.
+/// Add two 16-bit one's-complement sums with end-around carry.
 ///
 /// This is the same primitive used to assemble a TCP/UDP checksum from a
 /// pseudo-header sum and a payload sum.
@@ -40,9 +40,23 @@ pub fn combine_checksums(a: u16, b: u16) -> u16 {
     sum as u16
 }
 
-/// Compute the pseudo-header checksum for TCP/UDP, dispatching on the address
-/// family. Returns the *complemented* sum, ready to feed into
-/// [`combine_checksums`] with the payload checksum.
+/// Return the **uncomplemented** pseudo-header sum for TCP, UDP or ICMPv6.
+/// Returns zero for addresses from different families. The length includes
+/// the transport header and its payload.
+///
+/// Use [`transport_checksum`] for the complete checksum. When combining the
+/// pieces manually, undo the complement of [`checksum`] on the transport
+/// bytes and complement the combined sum.
+///
+/// ```
+/// # use pktkit::{Protocol, checksum, combine_checksums, pseudo_header_checksum, transport_checksum};
+/// # let src = "10.0.0.1".parse().unwrap();
+/// # let dst = "10.0.0.2".parse().unwrap();
+/// let udp = [0, 1, 0, 2, 0, 8, 0, 0];
+/// let pseudo = pseudo_header_checksum(Protocol::UDP, src, dst, udp.len() as u16);
+/// let sum = !combine_checksums(pseudo, !checksum(&udp));
+/// assert_eq!(sum, transport_checksum(Protocol::UDP, src, dst, &udp));
+/// ```
 pub fn pseudo_header_checksum(proto: Protocol, src: IpAddr, dst: IpAddr, length: u16) -> u16 {
     match (src, dst) {
         (IpAddr::V4(s), IpAddr::V4(d)) => {
@@ -73,7 +87,8 @@ pub fn pseudo_header_checksum(proto: Protocol, src: IpAddr, dst: IpAddr, length:
 /// `proto` mixed in. The result is the value to store in the checksum field.
 ///
 /// `pdu` must already have its own checksum field zeroed, and `src`/`dst` must
-/// be from the same address family as the enclosing packet.
+/// be from the same address family as the enclosing packet. The PDU must
+/// fit a 16-bit length. Encode a UDP result of zero as `0xffff` on the wire.
 ///
 /// ```
 /// # use pktkit::{transport_checksum, Protocol};
@@ -94,8 +109,8 @@ pub fn transport_checksum(proto: Protocol, src: IpAddr, dst: IpAddr, pdu: &[u8])
 pub(crate) fn raw_transport_sum(proto: Protocol, src: IpAddr, dst: IpAddr, pdu: &[u8]) -> u16 {
     let length = pdu.len().min(u16::MAX as usize) as u16;
     let pseudo = pseudo_header_checksum(proto, src, dst, length);
-    // `pseudo_header_checksum` and `checksum` both return complemented values;
-    // combining needs the raw sums, so undo the complement on the body.
+    // The pseudo-header sum is already raw. Only the body checksum must
+    // have its complement undone before adding the two.
     combine_checksums(pseudo, !checksum(pdu))
 }
 
