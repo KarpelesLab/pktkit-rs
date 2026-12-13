@@ -28,7 +28,7 @@ use std::time::Duration;
 pub struct ClientConfig {
     /// IPv4/IPv6 prefix assigned to the client.
     pub prefix: Option<IpPrefix>,
-    /// DNS servers [`Client::resolve`] queries, from the host's own sockets.
+    /// DNS servers `Client::resolve` queries, from the host's own sockets.
     /// The client learns none by itself; empty means `resolve` fails.
     pub dns: Vec<IpAddr>,
     /// The MTU of the link the client sends on, 1500 when unset. TCP sizes
@@ -46,7 +46,7 @@ pub struct ClientConfig {
     /// With [`fast_open`](Tuning::fast_open) on, the client takes Fast
     /// Open (RFC 7413) on both sides: its listeners take the data of a SYN
     /// with a valid cookie before the handshake completes, and
-    /// [`Client::dial_tcp_with_data`] sends its first data in the SYN to a
+    /// `Client::dial_tcp_with_data` sends its first data in the SYN to a
     /// server that has given it a cookie. A request then gets its answer in
     /// one round trip, not two.
     pub tcp: Tuning,
@@ -73,7 +73,7 @@ pub struct Client {
     /// Shared with the listeners bound to the client's own address, so that
     /// they report it as it is now, not as it was when they were opened.
     addr: Arc<Mutex<IpPrefix>>,
-    tcp: Arc<TcpStack>,
+    pub(super) tcp: Arc<TcpStack>,
     udp: Arc<UdpStack>,
     /// Inbound fragments awaiting the rest of their datagram.
     defrag: Mutex<Reassembler>,
@@ -149,7 +149,7 @@ impl Client {
     /// The returned [`TcpConn`] is in non-blocking mode; check
     /// [`TcpConn::poll_connect`] (or just try to write) to find out when it is
     /// up. This is how to connect on `wasm32`, where
-    /// [`dial_tcp`](Self::dial_tcp) is not available.
+    /// `dial_tcp` is not available.
     pub fn dial_tcp_nonblocking(&self, addr: SocketAddr) -> Result<TcpConn> {
         let local_ip = self.local_ip_for(addr)?;
         self.tcp.dial_nonblocking(local_ip, addr)
@@ -178,7 +178,7 @@ impl Client {
         self.tcp.next_deadline()
     }
 
-    fn local_ip_for(&self, addr: SocketAddr) -> Result<IpAddr> {
+    pub(super) fn local_ip_for(&self, addr: SocketAddr) -> Result<IpAddr> {
         tcp::local_ip_for(self.addr(), addr.ip()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -227,7 +227,7 @@ impl Client {
             .dial(local_ip, addr, Duration::from_secs(10), Some(data))
     }
 
-    /// Replace the DNS servers [`resolve`](Self::resolve) queries.
+    /// Replace the DNS servers `resolve` queries.
     pub fn set_dns(&self, dns: Vec<IpAddr>) {
         self.cfg.lock().unwrap().dns = dns;
     }

@@ -4,15 +4,16 @@
 //! `slirp::Stack`, a `wg::Adapter`, or any [`L3Connector`](crate::L3Connector).
 //! Layered on top of [`vtcp`](crate::vtcp), it provides:
 //!
-//! - [`Client::dial_tcp`] → a blocking [`TcpConn`] (`std::io::Read` + `Write`),
-//!   driven by a per-client TCP engine with a tick thread.
-//! - [`Client::listen_tcp`] → a [`Listener`] whose [`accept`](Listener::accept)
-//!   yields inbound [`TcpConn`]s (server side).
-//! - [`Client::dial_udp`] → a connected [`UdpConn`] over the virtual network.
-//! - [`Resolver`]: an RFC 1035 DNS resolver (A / AAAA), and [`Client::resolve`].
-//!   These query from the host's own sockets, not over the virtual network.
-//! - A hand-rolled HTTP/1.1 client ([`Request`] / [`Response`],
-//!   [`Client::http_get`]) — no third-party HTTP crate.
+//! - [`Client::dial_tcp_nonblocking`] opens a [`TcpConn`].
+//! - [`Client::listen_tcp`] returns a [`Listener`] whose [`accept`](Listener::accept)
+//!   yields inbound [`TcpConn`]s.
+//! - [`Client::dial_udp`] opens a connected [`UdpConn`].
+#![cfg_attr(
+    not(target_family = "wasm"),
+    doc = "- [`Client::dial_tcp`] blocks until connected, with timers on a per-client tick thread.
+- [`Resolver`] and [`Client::resolve`] query A and AAAA records over host sockets.
+- [`Client::http_get`] and [`Client::http`] exchange HTTP/1.1 [`Request`]s and [`Response`]s."
+)]
 //!
 //! # wasm32
 //!

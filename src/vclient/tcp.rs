@@ -14,6 +14,8 @@
 //! the timers run when the caller invokes [`Client::tick`](super::Client::tick),
 //! which [`Client::next_timer`](super::Client::next_timer) says when to do.
 
+mod snapshot;
+
 use crate::time::Instant;
 use crate::vtcp::ecn::IpEcn;
 use crate::vtcp::fastopen::{self, Gate};
