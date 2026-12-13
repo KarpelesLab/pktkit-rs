@@ -17,7 +17,7 @@
 //! holder of the fd. `hw_addr` is the latter's, a locally administered MAC of
 //! its own; the kernel side's is [`Tap::kernel_hw_addr`].
 //!
-//! [`Tun::from_fd`] adopts a TUN fd someone else opened instead: on a phone
+//! `Tun::from_fd` adopts a TUN fd someone else opened instead: on a phone
 //! the OS creates the interface and hands the app its fd, Android's
 //! `VpnService.Builder.establish()` and the utun of an iOS Packet Tunnel
 //! extension.
@@ -25,12 +25,12 @@
 //! Platform support:
 //! - **Linux, Android**: TUN and TAP via `/dev/net/tun`. On Android opening
 //!   one needs root like anywhere else; an app gets its TUN fd from
-//!   `VpnService` and adopts it with [`Tun::from_fd`].
+//!   `VpnService` and adopts it with `Tun::from_fd`.
 //! - **macOS, iOS**: TUN via the `utun` kernel control. TAP is not available
 //!   (the OS has no kernel TAP driver); [`Tap::open`] returns
 //!   `ErrorKind::Unsupported`. An iOS app may not create a utun itself, so
 //!   there [`Tun::open`] returns `ErrorKind::Unsupported` too and
-//!   [`Tun::from_fd`] is the way in. The Darwin path is compiled and type-checked against the
+//!   `Tun::from_fd` is the way in. The Darwin path is compiled and type-checked against the
 //!   Apple targets but cannot be exercised in the Linux CI sandbox; runtime
 //!   paths are marked `// TODO(tuntap): needs macOS`.
 //! - **Everywhere else**: the types compile but [`Tun::open`] and [`Tap::open`]
@@ -80,7 +80,7 @@ setters! {
 
 impl TuntapConfig {
     /// Ask for the device `name`. Empty lets the kernel pick one. For
-    /// [`Tun::from_fd`], the name to report if the fd cannot say its own.
+    /// `Tun::from_fd`, the name to report if the fd cannot say its own.
     pub fn new(name: impl Into<String>) -> TuntapConfig {
         TuntapConfig::default().name(name)
     }

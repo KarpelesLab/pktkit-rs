@@ -81,7 +81,7 @@ pub(crate) fn if_hw_addr(name: &str) -> Result<MacAddr> {
 }
 
 /// Resolve an interface name to its kernel index.
-#[cfg(feature = "afpacket")]
+#[cfg(all(target_os = "linux", feature = "afpacket"))]
 pub(crate) fn if_index(name: &str) -> Result<u32> {
     let cname = std::ffi::CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name has a NUL"))?;
@@ -96,7 +96,7 @@ pub(crate) fn if_index(name: &str) -> Result<u32> {
 }
 
 /// Read an interface's MTU via `SIOCGIFMTU`.
-#[cfg(feature = "afpacket")]
+#[cfg(all(target_os = "linux", feature = "afpacket"))]
 pub(crate) fn if_mtu(name: &str) -> Result<usize> {
     let sock = ioctl_socket()?;
     let mut ifr = ifreq(name)?;

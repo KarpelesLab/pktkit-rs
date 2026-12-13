@@ -1064,6 +1064,7 @@ impl Capture {
     }
 
     /// Whether the attachment is pinned, and so outlives this capture.
+    #[cfg(feature = "afxdp")]
     pub(crate) fn is_pinned(&self) -> bool {
         match &*self.link.lock().unwrap() {
             Attachment::Live(l) | Attachment::Adopted(l) => l.pin_path().is_some(),

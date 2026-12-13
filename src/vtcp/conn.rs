@@ -1172,7 +1172,7 @@ impl Conn {
     }
 
     /// The configuration the connection was made with.
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "vclient", feature = "slirp")))]
     pub(crate) fn config(&self) -> &ConnConfig {
         &self.cfg
     }
@@ -3042,7 +3042,7 @@ impl Conn {
         self.budget_share = Some(share);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "slirp"))]
     pub(crate) fn budget_share(&self) -> Option<&Arc<Budget>> {
         self.budget_share.as_ref()
     }
