@@ -29,7 +29,9 @@ use crate::vtcp::{Conn, ConnConfig, State, Tuning, segment::Segment};
 use crate::{IpPrefix, Packet, Protocol, checksum};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv4Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -111,10 +113,11 @@ struct Outbox {
 impl ConnState {
     fn new(
         key: ConnKey,
-        conn: Conn,
+        mut conn: Conn,
         stack: &TcpStack,
         pending_accept: Option<PendingAccept>,
     ) -> Arc<ConnState> {
+        conn.reserve_headroom(header_len(key.local_ip));
         Arc::new(ConnState {
             key,
             conn: Mutex::new(conn),
@@ -193,17 +196,14 @@ impl ConnState {
         // Each goes out with the ECN codepoint the engine asked for.
         let marks = conn.ecn_marks(&segments);
         let mut out = self.outbox.lock().unwrap();
-        for (seg, ecn) in segments.iter().zip(marks) {
-            let mut pkt = wrap_segment(
+        for (packet, ecn) in segments.into_iter().zip(marks) {
+            out.queue.push_back(finish_packet(
                 self.key.local_ip,
                 self.key.remote,
-                seg,
+                packet,
                 self.ipv4_dont_fragment,
-            );
-            if ecn != IpEcn::NOT_ECT {
-                crate::packet::set_ip_ecn(&mut pkt, ecn.0);
-            }
-            out.queue.push_back(pkt);
+                ecn,
+            ));
         }
     }
 
@@ -1743,64 +1743,61 @@ fn passive_key(local_ip: IpAddr, remote: IpAddr, seg: &Segment) -> ConnKey {
 
 // --- IP framing ------------------------------------------------------------
 
-/// Wrap a marshaled TCP segment in an IPv4 or IPv6 header with a correct TCP
-/// checksum.
-fn wrap_segment(src: IpAddr, dst: IpAddr, seg: &[u8], df: bool) -> Vec<u8> {
-    match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => wrap_v4_with_df(s, d, seg, df),
-        (IpAddr::V6(s), IpAddr::V6(d)) => wrap_v6(s, d, seg),
-        // Mismatched families shouldn't happen for a single connection.
-        _ => Vec::new(),
-    }
+fn header_len(src: IpAddr) -> usize {
+    if src.is_ipv4() { 20 } else { 40 }
 }
 
-fn tcp_checksum(src: IpAddr, dst: IpAddr, seg: &[u8]) -> u16 {
-    let pseudo = checksum::pseudo_header_checksum(Protocol::TCP, src, dst, seg.len() as u16);
-    let body = !checksum::checksum(seg); // raw (un-complemented) sum of the segment
-    !checksum::combine_checksums(pseudo, body)
+/// Stateless replies have no connection to reserve their IP header.
+fn wrap_segment(src: IpAddr, dst: IpAddr, seg: &[u8], df: bool) -> Vec<u8> {
+    let prefix = header_len(src);
+    let mut packet = Vec::with_capacity(prefix + seg.len());
+    packet.resize(prefix, 0);
+    packet.extend_from_slice(seg);
+    finish_packet(src, dst, packet, df, IpEcn::NOT_ECT)
 }
 
 #[cfg(test)]
 fn wrap_v4(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8]) -> Vec<u8> {
-    wrap_v4_with_df(src, dst, seg, false)
+    wrap_segment(src.into(), dst.into(), seg, false)
 }
 
-fn wrap_v4_with_df(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8], df: bool) -> Vec<u8> {
-    let total = 20 + seg.len();
-    let mut ip = vec![0u8; total];
-    ip[0] = 0x45;
-    ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    if df {
-        ip[6] = 0x40;
-    } else {
-        ip[4..6].copy_from_slice(&super::next_ipv4_id().to_be_bytes());
+/// Fill the zeroed prefix reserved by the engine. The payload stays where
+/// the TCP encoder wrote it, including when packets wait in the outbox.
+fn finish_packet(src: IpAddr, dst: IpAddr, mut packet: Vec<u8>, df: bool, ecn: IpEcn) -> Vec<u8> {
+    let total = packet.len();
+    let (ip, seg) = packet.split_at_mut(header_len(src));
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => {
+            ip[0] = 0x45;
+            ip[1] = ecn.0 & 3;
+            ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            if df {
+                ip[6] = 0x40;
+            } else {
+                ip[4..6].copy_from_slice(&super::next_ipv4_id().to_be_bytes());
+            }
+            ip[8] = 64;
+            ip[9] = Protocol::TCP.as_u8();
+            ip[12..16].copy_from_slice(&s.octets());
+            ip[16..20].copy_from_slice(&d.octets());
+            let cs = checksum::checksum(ip);
+            ip[10..12].copy_from_slice(&cs.to_be_bytes());
+        }
+        (IpAddr::V6(s), IpAddr::V6(d)) => {
+            ip[0] = 0x60;
+            ip[1] = (ecn.0 & 3) << 4;
+            ip[4..6].copy_from_slice(&(seg.len() as u16).to_be_bytes());
+            ip[6] = Protocol::TCP.as_u8();
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&s.octets());
+            ip[24..40].copy_from_slice(&d.octets());
+        }
+        // Mismatched families shouldn't happen for a single connection.
+        _ => return Vec::new(),
     }
-    ip[8] = 64;
-    ip[9] = Protocol::TCP.as_u8();
-    ip[12..16].copy_from_slice(&src.octets());
-    ip[16..20].copy_from_slice(&dst.octets());
-    let cs = checksum::checksum(&ip[..20]);
-    ip[10..12].copy_from_slice(&cs.to_be_bytes());
-    ip[20..].copy_from_slice(seg);
-    // Patch the TCP checksum into the segment region.
-    let tcp_cs = tcp_checksum(IpAddr::V4(src), IpAddr::V4(dst), seg);
-    ip[20 + 16..20 + 18].copy_from_slice(&tcp_cs.to_be_bytes());
-    ip
-}
-
-fn wrap_v6(src: Ipv6Addr, dst: Ipv6Addr, seg: &[u8]) -> Vec<u8> {
-    let total = 40 + seg.len();
-    let mut ip = vec![0u8; total];
-    ip[0] = 0x60;
-    ip[4..6].copy_from_slice(&(seg.len() as u16).to_be_bytes());
-    ip[6] = Protocol::TCP.as_u8();
-    ip[7] = 64;
-    ip[8..24].copy_from_slice(&src.octets());
-    ip[24..40].copy_from_slice(&dst.octets());
-    ip[40..].copy_from_slice(seg);
-    let tcp_cs = tcp_checksum(IpAddr::V6(src), IpAddr::V6(dst), seg);
-    ip[40 + 16..40 + 18].copy_from_slice(&tcp_cs.to_be_bytes());
-    ip
+    let tcp_cs = checksum::transport_checksum(Protocol::TCP, src, dst, seg);
+    seg[16..18].copy_from_slice(&tcp_cs.to_be_bytes());
+    packet
 }
 
 /// First and last port of the ephemeral range (RFC 6335 dynamic ports).
@@ -1841,6 +1838,37 @@ pub(crate) fn pick_port(
 mod tests {
     use super::*;
     use crate::vtcp::segment::flags;
+
+    #[test]
+    fn in_place_framing_preserves_odd_payloads_and_marks_in_both_families() {
+        for (src, dst) in [
+            (IpAddr::V4(US), IpAddr::V4(PEER)),
+            ("fd00::1".parse().unwrap(), "fd00::2".parse().unwrap()),
+        ] {
+            let seg = Segment {
+                src_port: 44001,
+                dst_port: 443,
+                flags: flags::ACK | flags::PSH,
+                payload: vec![17; 1399],
+                ..Default::default()
+            };
+            let mut packet = vec![0; header_len(src)];
+            packet.extend_from_slice(&seg.marshal());
+            let ptr = packet.as_ptr();
+            let packet = finish_packet(src, dst, packet, true, IpEcn::ECT0);
+            assert_eq!(packet.as_ptr(), ptr);
+            let packet = Packet::from_slice(&packet);
+            assert_eq!(crate::packet::ip_ecn(packet), IpEcn::ECT0.0);
+            if src.is_ipv4() {
+                assert!(packet.ipv4_dont_fragment() && packet.verify_ipv4_checksum());
+            }
+            assert_eq!(packet.verify_transport_checksum(), Some(true));
+            assert_eq!(
+                Segment::parse(packet.payload()).unwrap().payload,
+                seg.payload
+            );
+        }
+    }
 
     #[test]
     fn ipv4_df_applies_to_dials_listeners_and_resets() {

@@ -568,6 +568,36 @@ impl ConnConfig {
     }
 }
 
+/// A driver that owns the connection can reserve space for its network
+/// header. Standalone connections always return bare TCP segments.
+#[derive(Default)]
+struct Outgoing {
+    headroom: usize,
+    packets: Vec<Vec<u8>>,
+}
+
+impl super::snapshot::Wire for Outgoing {
+    fn encode(&self, w: &mut super::snapshot::Writer) {
+        // Preserve v1's Vec<Vec<u8>> of bare segments. The prefix belongs
+        // to the current driver only, even for an undrained window update.
+        w.put(&self.packets.len());
+        for packet in &self.packets {
+            w.bytes(&packet[self.headroom..]);
+        }
+    }
+
+    fn decode(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        let packets: Vec<Vec<u8>> = r.get()?;
+        if packets.iter().any(|seg| seg.len() < 20) {
+            return Err(super::snapshot::invalid());
+        }
+        Ok(Self {
+            headroom: 0,
+            packets,
+        })
+    }
+}
+
 /// A virtual TCP connection.
 ///
 /// `Conn` is single-threaded; if you need to share it across threads, wrap it
@@ -825,7 +855,7 @@ pub struct Conn {
     fin_recvd_signaled: bool,
 
     // Output queue drained by callers via [`take_outgoing`] / returned from methods.
-    outgoing: Vec<Vec<u8>>,
+    outgoing: Outgoing,
     /// The IP-ECN codepoint each of `outgoing` is to be sent with, and
     /// those of the segments last drained (see `ecn_marks`).
     outgoing_ecn: Vec<IpEcn>,
@@ -991,7 +1021,7 @@ impl Conn {
             last_recv: now,
             established_signaled: false,
             fin_recvd_signaled: false,
-            outgoing: Vec::new(),
+            outgoing: Outgoing::default(),
             outgoing_ecn: Vec::new(),
             last_marks: Vec::new(),
             tfo: FastOpen::default(),
@@ -1488,6 +1518,19 @@ impl Conn {
         Some((payload, mtu))
     }
 
+    /// Called once by the owning IP driver on a new or restored connection.
+    #[cfg(feature = "vclient")]
+    pub(crate) fn reserve_headroom(&mut self, headroom: usize) {
+        debug_assert_eq!(self.outgoing.headroom, 0);
+        self.outgoing.headroom = headroom;
+        for packet in &mut self.outgoing.packets {
+            let mut prefixed = Vec::with_capacity(headroom + packet.len());
+            prefixed.resize(headroom, 0);
+            prefixed.extend_from_slice(packet);
+            *packet = prefixed;
+        }
+    }
+
     /// Drain any queued outgoing segments.
     pub fn take_outgoing(&mut self) -> Vec<Vec<u8>> {
         // Reuse the two ECN buffers across batches. Keep a modest burst's
@@ -1498,7 +1541,7 @@ impl Conn {
             self.last_marks.clear();
         }
         std::mem::swap(&mut self.last_marks, &mut self.outgoing_ecn);
-        std::mem::take(&mut self.outgoing)
+        std::mem::take(&mut self.outgoing.packets)
     }
 
     /// The IP-ECN codepoint for each of `segs`, which this connection has
@@ -2162,7 +2205,9 @@ impl Conn {
             }
         }
         self.stats.segs_out += 1;
-        self.outgoing.push(seg.marshal_with_payload(bytes));
+        self.outgoing
+            .packets
+            .push(seg.marshal_with_payload(bytes, self.outgoing.headroom));
     }
 
     /// Answer an out-of-window segment with the duplicate ACK RFC 9293
@@ -4866,7 +4911,7 @@ impl Conn {
         // still reading, and the peer was free to take its time.
         if self.fin_wait2_deadline().is_some_and(|d| now >= d) {
             let rst = self.abort();
-            self.outgoing.extend(rst);
+            self.outgoing.packets.extend(rst);
             let marks = std::mem::take(&mut self.last_marks);
             self.outgoing_ecn.extend(marks);
         }
@@ -5866,6 +5911,25 @@ mod tests {
         assert_eq!(b.read(&mut data), 11);
         assert_eq!(&data, b"firstsecond");
         assert!(a.info().bytes_retrans >= 5);
+    }
+
+    #[test]
+    #[cfg(feature = "vclient")]
+    fn snapshot_queued_packets_exclude_driver_headroom() {
+        freeze();
+        let (mut a, _) = established(40178);
+        a.reserve_headroom(40);
+        a.queue_ack();
+        let image = a.snapshot();
+        let sent = a.take_outgoing().pop().unwrap();
+        assert_eq!(&sent[..40], &[0; 40]);
+        let mut bare = Conn::restore(&image).unwrap();
+        assert_eq!(bare.snapshot(), image);
+        assert_eq!(bare.take_outgoing()[0], sent[40..]);
+        let mut restored = Conn::restore(&image).unwrap();
+        restored.reserve_headroom(40);
+        assert_eq!(restored.snapshot(), image);
+        assert_eq!(restored.take_outgoing()[0], sent);
     }
 
     #[test]

@@ -111,15 +111,16 @@ impl Segment {
     /// callers must compute the TCP checksum over IP pseudo-header + segment
     /// and patch bytes 16..18 of the result before transmission.
     pub fn marshal(&self) -> Vec<u8> {
-        self.marshal_with_payload(&self.payload)
+        self.marshal_with_payload(&self.payload, 0)
     }
 
     /// Encode directly from the sender's retained bytes. The returned wire
     /// image is independent of subsequent ACKs or buffer compaction.
-    pub(super) fn marshal_with_payload(&self, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn marshal_with_payload(&self, payload: &[u8], headroom: usize) -> Vec<u8> {
         let hdr_len = 20 + options::options_len(&self.options);
-        let mut out = Vec::with_capacity(hdr_len + payload.len());
-        out.resize(hdr_len, 0);
+        let mut packet = Vec::with_capacity(headroom + hdr_len + payload.len());
+        packet.resize(headroom + hdr_len, 0);
+        let out = &mut packet[headroom..];
         out[0..2].copy_from_slice(&self.src_port.to_be_bytes());
         out[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
         out[4..8].copy_from_slice(&self.seq.to_be_bytes());
@@ -132,8 +133,8 @@ impl Segment {
         // Straight into place: an intermediate buffer per segment cost
         // more than the rest of the header together.
         options::write_options(&self.options, &mut out[20..hdr_len]);
-        out.extend_from_slice(payload);
-        out
+        packet.extend_from_slice(payload);
+        packet
     }
 
     /// Payload byte count.
