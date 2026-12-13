@@ -111,13 +111,21 @@ impl Segment {
     /// callers must compute the TCP checksum over IP pseudo-header + segment
     /// and patch bytes 16..18 of the result before transmission.
     pub fn marshal(&self) -> Vec<u8> {
-        self.marshal_with_payload(&self.payload, 0)
+        self.marshal_with_payload(&self.payload, 0, None)
     }
 
     /// Encode directly from the sender's retained bytes. The returned wire
     /// image is independent of subsequent ACKs or buffer compaction.
-    pub(super) fn marshal_with_payload(&self, payload: &[u8], headroom: usize) -> Vec<u8> {
-        let hdr_len = 20 + options::options_len(&self.options);
+    pub(super) fn marshal_with_payload(
+        &self,
+        payload: &[u8],
+        headroom: usize,
+        timestamp: Option<[u8; 12]>,
+    ) -> Vec<u8> {
+        let hdr_len = 20
+            + timestamp
+                .as_ref()
+                .map_or_else(|| options::options_len(&self.options), |ts| ts.len());
         let mut packet = Vec::with_capacity(headroom + hdr_len + payload.len());
         packet.resize(headroom + hdr_len, 0);
         let out = &mut packet[headroom..];
@@ -132,7 +140,12 @@ impl Segment {
         out[18..20].copy_from_slice(&self.urgent.to_be_bytes());
         // Straight into place: an intermediate buffer per segment cost
         // more than the rest of the header together.
-        options::write_options(&self.options, &mut out[20..hdr_len]);
+        if let Some(ts) = timestamp {
+            debug_assert!(self.options.is_empty());
+            out[20..hdr_len].copy_from_slice(&ts);
+        } else {
+            options::write_options(&self.options, &mut out[20..hdr_len]);
+        }
         packet.extend_from_slice(payload);
         packet
     }
@@ -205,6 +218,23 @@ mod tests {
         let p = Segment::parse(&raw).unwrap();
         assert_eq!(p.payload, b"hello");
         assert_eq!(get_mss(&p.options), 1460);
+    }
+
+    #[test]
+    fn inline_timestamp_matches_owned_options_with_and_without_headroom() {
+        let mut seg = Segment {
+            seq: 1,
+            ack: 2,
+            flags: flags::ACK | flags::PSH,
+            ..Default::default()
+        };
+        let stamp = options::timestamp_bytes(0xfedc_ba98, 0x7654_3210);
+        let ip = seg.marshal_with_payload(b"test", 40, Some(stamp));
+        assert_eq!(&ip[..40], &[0; 40]);
+        seg.options
+            .push(options::timestamp_option(0xfedc_ba98, 0x7654_3210));
+        seg.payload = b"test".to_vec();
+        assert_eq!(ip[40..], seg.marshal());
     }
 
     #[test]

@@ -27,8 +27,8 @@ use super::ecn::{Ecn, EcnMode, IpEcn};
 use super::fastopen::{self, FastOpen, Gate};
 use super::info::{self, Chrono, Chronos, Counters, SlowStartExit, TcpInfo};
 use super::options::{
-    self, SackBlock, TcpOption, get_sack_blocks, get_timestamp, get_wscale, has_sack_perm,
-    mss_option, sack_option, sack_perm_option, timestamp_option, wscale_option,
+    self, DataOptions, SackBlock, TcpOption, get_sack_blocks, get_timestamp, get_wscale,
+    has_sack_perm, mss_option, sack_option, sack_perm_option, timestamp_option, wscale_option,
 };
 use super::plpmtud::{self, MtuProbing, Probe, Search};
 use super::rate::RateSample;
@@ -1490,7 +1490,7 @@ impl Conn {
     /// asks) that one segment lost to its size costs little.
     fn probe_due(
         &mut self,
-        opts: &[TcpOption],
+        opts: &DataOptions,
         room: usize,
         pending: usize,
         cc_room: u32,
@@ -1505,8 +1505,7 @@ impl Conn {
             return None;
         }
         let mtu = self.plpmtud.next_probe(self.now)?;
-        let payload = (mtu as usize)
-            .checked_sub(self.header_overhead() as usize + options::options_len(opts))?;
+        let payload = (mtu as usize).checked_sub(self.header_overhead() as usize + opts.len())?;
         let need = payload + (DUP_THRESH as usize + 1) * usize::from(self.mss);
         if payload <= room
             || pending < need
@@ -1669,7 +1668,7 @@ impl Conn {
             ..Default::default()
         };
         self.tfo.syn_data = syn_data as u32;
-        self.queue_payload(syn, Payload::New(syn_data));
+        self.queue_payload(syn, Payload::New(syn_data), None);
         self.send_buf.as_mut().unwrap().advance_sent(syn_data);
         self.rto.start_timing(iss, self.now);
         self.start_rto();
@@ -1998,11 +1997,7 @@ impl Conn {
     }
 
     /// The options a segment sent now carries: timestamps and SACK blocks.
-    fn segment_options(&self) -> Vec<TcpOption> {
-        let mut opts = Vec::with_capacity(2);
-        if self.ts_ok {
-            opts.push(timestamp_option(self.ts_now(), self.ts_recent));
-        }
+    fn segment_options(&self) -> DataOptions {
         if self.sack_ok
             && let Some(rb) = self.recv_buf.as_ref()
             && (rb.has_ooo() || self.dsack_out.is_some())
@@ -2028,14 +2023,19 @@ impl Conn {
                 }
             }
             if !blocks.is_empty() {
+                let mut opts = Vec::with_capacity(2);
+                if self.ts_ok {
+                    opts.push(timestamp_option(self.ts_now(), self.ts_recent));
+                }
                 opts.push(sack_option(&blocks));
+                return DataOptions::Other(opts);
             }
         }
-        opts
-    }
-
-    fn add_options(&self, seg: &mut Segment) {
-        seg.options.extend(self.segment_options());
+        if self.ts_ok {
+            DataOptions::Timestamp(options::timestamp_bytes(self.ts_now(), self.ts_recent))
+        } else {
+            DataOptions::Other(Vec::new())
+        }
     }
 
     /// Payload that fits a segment beside `opts`. The MSS counts data only
@@ -2043,10 +2043,8 @@ impl Conn {
     /// 6691 §2, RFC 9293 §3.7.1), like Linux's `tcp_current_mss`: a full
     /// segment with timestamps and SACK blocks would otherwise exceed the
     /// MTU the peer derived its MSS from.
-    fn payload_room(&self, opts: &[TcpOption]) -> usize {
-        (self.mss as usize)
-            .saturating_sub(options::options_len(opts))
-            .max(1)
+    fn payload_room(&self, opts: &DataOptions) -> usize {
+        (self.mss as usize).saturating_sub(opts.len()).max(1)
     }
 
     /// [`payload_room`](Self::payload_room) for a segment sent now.
@@ -2159,10 +2157,26 @@ impl Conn {
     }
 
     fn queue_seg(&mut self, seg: Segment) {
-        self.queue_payload(seg, Payload::Empty);
+        self.queue_payload(seg, Payload::Empty, None);
     }
 
-    fn queue_payload(&mut self, mut seg: Segment, mut payload: Payload) {
+    fn queue_data(&mut self, mut seg: Segment, payload: Payload, opts: DataOptions) {
+        let timestamp = match opts {
+            DataOptions::Timestamp(ts) => Some(ts),
+            DataOptions::Other(options) => {
+                seg.options = options;
+                None
+            }
+        };
+        self.queue_payload(seg, payload, timestamp);
+    }
+
+    fn queue_payload(
+        &mut self,
+        mut seg: Segment,
+        mut payload: Payload,
+        timestamp: Option<[u8; 12]>,
+    ) {
         debug_assert!(seg.payload.is_empty());
         let bytes = match payload {
             Payload::Empty => &[][..],
@@ -2205,9 +2219,11 @@ impl Conn {
             }
         }
         self.stats.segs_out += 1;
-        self.outgoing
-            .packets
-            .push(seg.marshal_with_payload(bytes, self.outgoing.headroom));
+        self.outgoing.packets.push(seg.marshal_with_payload(
+            bytes,
+            self.outgoing.headroom,
+            timestamp,
+        ));
     }
 
     /// Answer an out-of-window segment with the duplicate ACK RFC 9293
@@ -2247,7 +2263,7 @@ impl Conn {
     fn queue_ack(&mut self) {
         let snd_nxt = self.send_buf.as_ref().map(|s| s.nxt()).unwrap_or(0);
         let rcv_nxt = self.recv_buf.as_ref().map(|r| r.nxt()).unwrap_or(0);
-        let mut seg = Segment {
+        let seg = Segment {
             src_port: self.cfg.local_port,
             dst_port: self.cfg.remote_port,
             seq: snd_nxt,
@@ -2256,14 +2272,13 @@ impl Conn {
             window: self.rcv_window(),
             ..Default::default()
         };
-        self.add_options(&mut seg);
-        self.queue_seg(seg);
+        self.queue_data(seg, Payload::Empty, self.segment_options());
     }
 
     fn queue_fin(&mut self) {
         let snd_nxt = self.send_buf.as_ref().map(|s| s.nxt()).unwrap_or(0);
         let rcv_nxt = self.recv_buf.as_ref().map(|r| r.nxt()).unwrap_or(0);
-        let mut seg = Segment {
+        let seg = Segment {
             src_port: self.cfg.local_port,
             dst_port: self.cfg.remote_port,
             seq: snd_nxt,
@@ -2272,8 +2287,7 @@ impl Conn {
             window: self.rcv_window(),
             ..Default::default()
         };
-        self.add_options(&mut seg);
-        self.queue_seg(seg);
+        self.queue_data(seg, Payload::Empty, self.segment_options());
         if let Some(s) = self.send_buf.as_mut() {
             s.advance_sent(1); // FIN consumes 1 seq
         }
@@ -4345,7 +4359,7 @@ impl Conn {
                 }
             }
         }
-        let mut seg = Segment {
+        let seg = Segment {
             src_port: self.cfg.local_port,
             dst_port: self.cfg.remote_port,
             seq,
@@ -4358,8 +4372,7 @@ impl Conn {
             window: self.rcv_window(),
             ..Default::default()
         };
-        self.add_options(&mut seg);
-        self.queue_payload(seg, payload);
+        self.queue_data(seg, payload, self.segment_options());
         let tsval = self.ts_now();
         self.score.on_retransmit(seq, len, self.now, tsval);
         self.note_sent(len);
@@ -4418,7 +4431,7 @@ impl Conn {
     }
 
     /// Send `n` bytes of new data as one segment carrying `opts`.
-    fn send_new(&mut self, n: usize, opts: Vec<TcpOption>) {
+    fn send_new(&mut self, n: usize, opts: DataOptions) {
         let sb = self.send_buf.as_ref().unwrap();
         let len = n.min(sb.pending());
         if len == 0 {
@@ -4433,10 +4446,9 @@ impl Conn {
             ack: rcv_nxt,
             flags: flags::ACK | flags::PSH,
             window: self.rcv_window(),
-            options: opts,
             ..Default::default()
         };
-        self.queue_payload(seg, Payload::New(len));
+        self.queue_data(seg, Payload::New(len), opts);
         self.send_buf.as_mut().unwrap().advance_sent(len);
         let tsval = self.ts_now();
         self.score
@@ -5115,7 +5127,7 @@ impl Conn {
         // As it goes again: cut to the MSS, with the options it carries
         // now. A segment small enough, however often it times out, is not
         // the path's MTU's doing.
-        let opts = options::options_len(&self.segment_options()) as u32;
+        let opts = self.segment_options().len() as u32;
         let size = (len + opts).min(u32::from(self.mss)) + self.header_overhead();
         if let Some(low) = self.plpmtud.black_hole_target(size) {
             self.plpmtud.on_black_hole(low, self.now);
@@ -5220,7 +5232,7 @@ impl Conn {
             (sb.una(), Payload::Retransmit(1))
         };
         let rcv_nxt = self.recv_buf.as_ref().unwrap().nxt();
-        let mut seg = Segment {
+        let seg = Segment {
             src_port: self.cfg.local_port,
             dst_port: self.cfg.remote_port,
             seq,
@@ -5229,8 +5241,7 @@ impl Conn {
             window: self.rcv_window(),
             ..Default::default()
         };
-        self.add_options(&mut seg);
-        self.queue_payload(seg, payload);
+        self.queue_data(seg, payload, self.segment_options());
         self.persist_backoff = self.persist_backoff.saturating_mul(2);
         if self.persist_backoff > MAX_RTO {
             self.persist_backoff = MAX_RTO;
@@ -5270,7 +5281,7 @@ impl Conn {
             }
             let snd_nxt = self.send_buf.as_ref().unwrap().nxt().wrapping_sub(1);
             let rcv_nxt = self.recv_buf.as_ref().unwrap().nxt();
-            let mut seg = Segment {
+            let seg = Segment {
                 src_port: self.cfg.local_port,
                 dst_port: self.cfg.remote_port,
                 seq: snd_nxt,
@@ -5279,8 +5290,7 @@ impl Conn {
                 window: self.rcv_window(),
                 ..Default::default()
             };
-            self.add_options(&mut seg);
-            self.queue_seg(seg);
+            self.queue_data(seg, Payload::Empty, self.segment_options());
             self.keepalive_sent += 1;
         }
         if self.keepalive_sent > 0 {

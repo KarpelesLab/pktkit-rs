@@ -156,14 +156,37 @@ pub fn sack_option(blocks: &[SackBlock]) -> TcpOption {
     }
 }
 
+/// Options on synchronized connections. In the usual in-order case there
+/// is either nothing or a timestamp, both of which fit inline. Keep the
+/// general encoder for the less frequent combinations with SACK.
+pub(super) enum DataOptions {
+    Timestamp([u8; 12]),
+    Other(Vec<TcpOption>),
+}
+
+impl DataOptions {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Timestamp(ts) => ts.len(),
+            Self::Other(opts) => options_len(opts),
+        }
+    }
+}
+
+/// The timestamp as the only option, including the two padding bytes.
+pub(super) fn timestamp_bytes(ts_val: u32, ts_ecr: u32) -> [u8; 12] {
+    let mut bytes = [kind::End; 12];
+    bytes[..2].copy_from_slice(&[kind::Timestamp, 10]);
+    bytes[2..6].copy_from_slice(&ts_val.to_be_bytes());
+    bytes[6..10].copy_from_slice(&ts_ecr.to_be_bytes());
+    bytes
+}
+
 /// A Timestamps option (TSval, TSecr).
 pub fn timestamp_option(ts_val: u32, ts_ecr: u32) -> TcpOption {
-    let mut data = Vec::with_capacity(8);
-    data.extend_from_slice(&ts_val.to_be_bytes());
-    data.extend_from_slice(&ts_ecr.to_be_bytes());
     TcpOption {
         kind: kind::Timestamp,
-        data,
+        data: timestamp_bytes(ts_val, ts_ecr)[2..10].to_vec(),
     }
 }
 
