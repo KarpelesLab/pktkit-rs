@@ -20,6 +20,7 @@ use crate::wg::constants::{
     NoisePrivateKey, NoisePublicKey, REJECT_AFTER_TIME, TAI64N_TIMESTAMP_SIZE,
 };
 use crate::wg::crypto::x25519_public;
+use crate::wg::handshake::Handshake;
 use crate::wg::replay::SlidingWindow;
 use crate::wg::timers::{PeerTimers, TimerAction, earliest};
 use crate::wg::transport::EncryptError;
@@ -353,8 +354,70 @@ pub(crate) struct Session {
     pub keypair_next: Option<Arc<Keypair>>,
     pub last_received: Instant,
     pub last_sent: Instant,
-    #[allow(dead_code)]
     pub peer_key: NoisePublicKey,
+    /// The age indexed for cleanup. A session with no keys can be touched
+    /// by an in-flight packet after cleanup. That can postpone its next
+    /// expiry, so always check the actual activity before dropping it.
+    cleanup: Option<Instant>,
+}
+
+impl Session {
+    fn keys(&self) -> impl Iterator<Item = &Arc<Keypair>> {
+        [
+            &self.keypair_current,
+            &self.keypair_prev,
+            &self.keypair_next,
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn schedule_cleanup(&mut self, ages: &mut PeerTimes) {
+        let inactive = (self.keypair_current.is_none() && self.keypair_next.is_none())
+            .then(|| self.last_received.max(self.last_sent));
+        let first_key = self.keys().map(|kp| kp.created).min();
+        let next = earliest(inactive, first_key).expect("session has keys or is inactive");
+        if let Some(old) = self.cleanup.replace(next) {
+            if old == next {
+                return;
+            }
+            ages.remove(&(old, self.peer_key.0));
+        }
+        ages.insert((next, self.peer_key.0));
+    }
+}
+
+/// One pending initiation per peer, also indexed by creation time so that
+/// neither a retry nor a cleanup walks every other pending initiation.
+#[derive(Default)]
+struct Pending {
+    by_index: HashMap<u32, Handshake>,
+    by_peer: HashMap<NoisePublicKey, u32>,
+    created: BTreeSet<(Instant, u32)>,
+}
+
+impl Pending {
+    fn insert(&mut self, index: u32, hs: Handshake) {
+        self.remove_peer(&hs.remote_static);
+        self.created.insert((hs.created, index));
+        self.by_peer.insert(hs.remote_static, index);
+        self.by_index.insert(index, hs);
+    }
+
+    fn remove_peer(&mut self, peer: &NoisePublicKey) {
+        if let Some(&idx) = self.by_peer.get(peer) {
+            self.remove(idx);
+        }
+    }
+
+    fn remove(&mut self, idx: u32) -> bool {
+        let Some(hs) = self.by_index.remove(&idx) else {
+            return false;
+        };
+        self.by_peer.remove(&hs.remote_static);
+        self.created.remove(&(hs.created, idx));
+        true
+    }
 }
 
 /// The full WireGuard state machine for one identity.
@@ -364,7 +427,11 @@ pub struct Handler {
 
     peers: RwLock<HashMap<NoisePublicKey, PeerEntry>>,
 
-    pub(crate) handshakes: Mutex<HashMap<u32, crate::wg::handshake::Handshake>>,
+    handshakes: Mutex<Pending>,
+    /// Only unknown peers with an expiry. Taken after the peers lock.
+    peer_expiry: Mutex<PeerTimes>,
+    /// One age per session, taken after sessions and keypairs.
+    session_ages: Mutex<PeerTimes>,
     pub(crate) keypairs: RwLock<HashMap<u32, Arc<Keypair>>>,
     pub(crate) sessions: RwLock<HashMap<NoisePublicKey, Session>>,
 
@@ -424,7 +491,9 @@ impl Handler {
             private_key: priv_key,
             public_key: pub_key,
             peers: RwLock::new(HashMap::new()),
-            handshakes: Mutex::new(HashMap::new()),
+            handshakes: Mutex::default(),
+            peer_expiry: Mutex::default(),
+            session_ages: Mutex::default(),
             keypairs: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             on_unknown_peer: Mutex::new(cfg.on_unknown_peer),
@@ -521,7 +590,35 @@ impl Handler {
             if let Some(d) = p.timers.lock().expect("timers lock").scheduled {
                 self.timers.lock().expect("timer index").remove(&(d, key.0));
             }
+            if p.accepted_unknown
+                && let Some(at) = p.expires_at
+            {
+                self.peer_expiry
+                    .lock()
+                    .expect("peer expiry")
+                    .remove(&(at, key.0));
+            }
             self.tombstones.lock().expect("tombstones lock").record(&p);
+        }
+        // All lookups are now by peer, so we can finish removal before
+        // letting another thread authorize the key again. A new session
+        // or initiation for it must not get swept up with the old one.
+        self.handshakes
+            .lock()
+            .expect("handshakes lock")
+            .remove_peer(key);
+        let mut sess = self.sessions.write().expect("sessions lock");
+        if let Some(s) = sess.remove(key) {
+            let mut kps = self.keypairs.write().expect("keypairs lock");
+            for kp in s.keys() {
+                kps.remove(&kp.local_index);
+            }
+            if let Some(at) = s.cleanup {
+                self.session_ages
+                    .lock()
+                    .expect("session ages")
+                    .remove(&(at, key.0));
+            }
         }
     }
 
@@ -565,11 +662,8 @@ impl Handler {
     /// timestamp is remembered (for the last few thousand keys removed), so
     /// an initiation recorded before cannot be replayed once it is back.
     pub fn remove_peer(&self, peer_key: &NoisePublicKey) {
-        // Deauthorize first: install() holds the peers lock through the
-        // installation, so a handshake finishing concurrently either sees
-        // the peer gone or installs before the sweep below removes it.
         self.take_peer_locked(&mut self.peers.write().expect("peers lock"), peer_key);
-        self.forget_peers(std::slice::from_ref(peer_key));
+        self.notify_removals(std::slice::from_ref(peer_key));
     }
 
     /// Call `hook` whenever peers leave the table, for as long as it is
@@ -603,27 +697,10 @@ impl Handler {
         self.has_timer_hooks.store(true, Ordering::Release);
     }
 
-    /// Tear down the session state of peers already out of the table, and
-    /// tell the watchers.
-    fn forget_peers(&self, gone: &[NoisePublicKey]) {
+    fn notify_removals(&self, gone: &[NoisePublicKey]) {
         if gone.is_empty() {
             return;
         }
-        self.handshakes
-            .lock()
-            .expect("handshakes lock")
-            .retain(|_, hs| !gone.contains(&hs.remote_static));
-        let mut sess = self.sessions.write().expect("sessions lock");
-        for k in gone {
-            sess.remove(k);
-        }
-        // Sweep the index rather than only the session's slots, so nothing
-        // indexed for the peer outlives it whichever way it got there.
-        self.keypairs
-            .write()
-            .expect("keypairs lock")
-            .retain(|_, kp| !gone.contains(&kp.peer_key));
-        drop(sess);
         // Outside every lock: the hooks take their owners' locks and run
         // connector cleanups, caller code that may call back in here.
         let hooks: Vec<Arc<PeerRemovedFn>> = {
@@ -688,7 +765,18 @@ impl Handler {
         if p.expires_at == at {
             return None;
         }
-        p.expires_at = at;
+        {
+            let mut expiry = self.peer_expiry.lock().expect("peer expiry");
+            if let Some(old) = p.expires_at {
+                expiry.remove(&(old, p.public_key.0));
+            }
+            p.expires_at = at;
+            if p.accepted_unknown
+                && let Some(new) = at
+            {
+                expiry.insert((new, p.public_key.0));
+            }
+        }
         let mut t = p.timers.lock().expect("timers lock");
         let old = t.scheduled;
         self.reschedule(p, &mut t, old)
@@ -1041,30 +1129,26 @@ impl Handler {
     /// the moment after.
     fn maintenance_deadline(&self) -> Option<Instant> {
         let after = |t: Instant, d: Duration| t.checked_add(d + Duration::from_nanos(1));
-        let mut next = None;
-        for p in self.peers.read().expect("peers lock").values() {
-            if p.accepted_unknown
-                && let Some(exp) = p.expires_at
-            {
-                next = earliest(next, after(exp, EXPIRED_PEER_GRACE));
-            }
-        }
-        for h in self.handshakes.lock().expect("handshakes lock").values() {
-            next = earliest(next, after(h.created, REJECT_AFTER_TIME));
-        }
-        for s in self.sessions.read().expect("sessions lock").values() {
-            for kp in [&s.keypair_current, &s.keypair_prev, &s.keypair_next]
-                .into_iter()
-                .flatten()
-            {
-                next = earliest(next, after(kp.created, REJECT_AFTER_TIME));
-            }
-            if s.keypair_current.is_none() && s.keypair_next.is_none() {
-                let last_active = s.last_received.max(s.last_sent);
-                next = earliest(next, after(last_active, REJECT_AFTER_TIME));
-            }
-        }
-        next
+        let peer = self
+            .peer_expiry
+            .lock()
+            .expect("peer expiry")
+            .first()
+            .and_then(|(t, _)| after(*t, EXPIRED_PEER_GRACE));
+        let handshake = self
+            .handshakes
+            .lock()
+            .expect("handshakes lock")
+            .created
+            .first()
+            .and_then(|(t, _)| after(*t, REJECT_AFTER_TIME));
+        let session = self
+            .session_ages
+            .lock()
+            .expect("session ages")
+            .first()
+            .and_then(|(t, _)| after(*t, REJECT_AFTER_TIME));
+        earliest(peer, earliest(handshake, session))
     }
 
     pub(crate) fn with_timers<R>(
@@ -1131,75 +1215,96 @@ impl Handler {
     /// [expiry](Self::set_peer_expiry), stale handshakes and inactive
     /// sessions.
     pub fn maintenance(&self) {
-        self.prune_expired_peers(Instant::now());
-        self.cleanup_handshakes();
-        self.cleanup_sessions();
+        let now = Instant::now();
+        if self.maintenance_deadline().is_some_and(|d| d <= now) {
+            self.prune_expired_peers(now);
+            self.cleanup_handshakes(now);
+            self.cleanup_sessions(now);
+        }
     }
 
-    /// Remove the peers taken from `on_unknown_peer` that expired more than
-    /// [`EXPIRED_PEER_GRACE`] ago, with their state. Kept for ever, they
-    /// would count against [`unknown_peer_limit`](Config::unknown_peer_limit)
-    /// for good. The operator's own peers are left alone.
+    /// Only peers taken from `on_unknown_peer` may be pruned. Under the
+    /// peers lock, the earliest expiry is also the first possible eviction.
+    fn oldest_expired(&self, now: Instant, grace: Duration) -> Option<NoisePublicKey> {
+        self.peer_expiry
+            .lock()
+            .expect("peer expiry")
+            .first()
+            .filter(|(t, _)| now.saturating_duration_since(*t) > grace)
+            .map(|(_, key)| NoisePublicKey(*key))
+    }
+
     fn prune_expired_peers(&self, now: Instant) {
-        let gone: Vec<NoisePublicKey> = {
+        let mut gone = Vec::new();
+        {
             let mut peers = self.peers.write().expect("peers lock");
-            let gone: Vec<NoisePublicKey> = peers
-                .values()
-                .filter(|p| {
-                    p.accepted_unknown
-                        && p.expires_at.is_some_and(|exp| {
-                            now.saturating_duration_since(exp) > EXPIRED_PEER_GRACE
-                        })
-                })
-                .map(|p| p.public_key)
-                .collect();
-            for k in &gone {
-                self.take_peer_locked(&mut peers, k);
+            while let Some(key) = self.oldest_expired(now, EXPIRED_PEER_GRACE) {
+                self.take_peer_locked(&mut peers, &key);
+                gone.push(key);
             }
-            gone
-        };
-        self.forget_peers(&gone);
+        }
+        self.notify_removals(&gone);
     }
 
-    fn cleanup_handshakes(&self) {
+    fn cleanup_handshakes(&self, now: Instant) {
         let mut hs = self.handshakes.lock().expect("handshakes lock");
-        let n = Instant::now();
-        hs.retain(|_, h| n.duration_since(h.created) <= REJECT_AFTER_TIME);
+        while let Some(&(created, idx)) = hs.created.first() {
+            if now.saturating_duration_since(created) <= REJECT_AFTER_TIME {
+                break;
+            }
+            hs.remove(idx);
+        }
     }
 
-    fn cleanup_sessions(&self) {
-        let n = Instant::now();
+    fn cleanup_sessions(&self, now: Instant) {
         let mut sess = self.sessions.write().expect("sessions lock");
         let mut kps = self.keypairs.write().expect("keypairs lock");
-        // A keypair past REJECT_AFTER_TIME can neither send nor receive, so
-        // its index entry and slot only take up room.
-        sess.retain(|_, s| {
+        let mut ages = self.session_ages.lock().expect("session ages");
+        let expired = |at| now.saturating_duration_since(at) > REJECT_AFTER_TIME;
+        while let Some(&(first, key)) = ages.first() {
+            if !expired(first) {
+                break;
+            }
+            ages.pop_first();
+            let peer = NoisePublicKey(key);
+            let s = sess.get_mut(&peer).expect("indexed session");
+            s.cleanup = None;
             for slot in [
                 &mut s.keypair_current,
                 &mut s.keypair_prev,
                 &mut s.keypair_next,
             ] {
-                if slot
-                    .as_ref()
-                    .is_some_and(|kp| n.duration_since(kp.created) > REJECT_AFTER_TIME)
-                {
+                if slot.as_ref().is_some_and(|kp| expired(kp.created)) {
                     kps.remove(&slot.take().unwrap().local_index);
                 }
             }
-            let last_active = s.last_received.max(s.last_sent);
-            n.duration_since(last_active) <= REJECT_AFTER_TIME
-                || s.keypair_current.is_some()
-                || s.keypair_next.is_some()
-        });
+            if s.keypair_current.is_none()
+                && s.keypair_next.is_none()
+                && expired(s.last_received.max(s.last_sent))
+            {
+                // A previous key may have been installed after the current
+                // one in simultaneous handshakes. Retire its index too.
+                for kp in s.keys() {
+                    kps.remove(&kp.local_index);
+                }
+                sess.remove(&peer);
+            } else {
+                s.schedule_cleanup(&mut ages);
+            }
+        }
     }
 
     /// Drop connection state and cancel handshake retries. Authorizations
     /// and persistent keepalive intervals survive. A configured keepalive
     /// will restart the connection after its interval if polling continues.
     pub fn close(&self) -> Result<()> {
-        self.handshakes.lock().expect("handshakes lock").clear();
-        self.keypairs.write().expect("keypairs lock").clear();
-        self.sessions.write().expect("sessions lock").clear();
+        *self.handshakes.lock().expect("handshakes lock") = Pending::default();
+        {
+            let mut sess = self.sessions.write().expect("sessions lock");
+            self.keypairs.write().expect("keypairs lock").clear();
+            self.session_ages.lock().expect("session ages").clear();
+            sess.clear();
+        }
         let now = Instant::now();
         for peer in self.peers() {
             self.with_timers(&peer, |t| {
@@ -1266,21 +1371,24 @@ impl Handler {
         }
     }
 
-    pub(crate) fn insert_handshake(
-        &self,
-        idx: u32,
-        hs: crate::wg::handshake::Handshake,
-    ) -> Result<()> {
+    pub(crate) fn insert_handshake(&self, idx: u32, hs: Handshake) -> Result<()> {
+        // Hold authorization through publication, as for install(). A
+        // peer removed while the initiation was being built cannot leave
+        // a pending handshake behind the removal sweep.
+        let peers = self.peers.read().expect("peers lock");
         let mut g = self.handshakes.lock().expect("handshakes lock");
-        // One pending initiation per peer, as in the reference: a retry
-        // supersedes the last, and a response to the old one is refused.
-        // Keeping them would stack up an entry per retry.
-        // With initiations only built for authorized peers, that bounds the
-        // table by the peer table.
-        g.retain(|_, old| old.remote_static != hs.remote_static);
+        if !peers
+            .get(&hs.remote_static)
+            .is_some_and(|p| p.authorized(Instant::now()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "peer not authorized",
+            ));
+        }
         // allocate_index handed out a free index, but another handshake may
         // have drawn the same one since: refuse rather than replace it.
-        if g.contains_key(&idx) || self.has_keypair_index(idx) {
+        if g.by_index.contains_key(&idx) || self.has_keypair_index(idx) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "local index in use",
@@ -1293,10 +1401,11 @@ impl Handler {
     /// A copy of the pending handshake at `idx`. The entry stays in place
     /// until [`complete_handshake`](Self::complete_handshake), so a forged
     /// response that fails authentication cannot discard it.
-    pub(crate) fn peek_handshake(&self, idx: u32) -> Option<crate::wg::handshake::Handshake> {
+    pub(crate) fn peek_handshake(&self, idx: u32) -> Option<Handshake> {
         self.handshakes
             .lock()
             .expect("handshakes lock")
+            .by_index
             .get(&idx)
             .cloned()
     }
@@ -1305,17 +1414,14 @@ impl Handler {
     /// authenticated. False if it is already gone: another copy of the same
     /// response completed it first.
     pub(crate) fn complete_handshake(&self, idx: u32) -> bool {
-        self.handshakes
-            .lock()
-            .expect("handshakes lock")
-            .remove(&idx)
-            .is_some()
+        self.handshakes.lock().expect("handshakes lock").remove(idx)
     }
 
     pub(crate) fn has_handshake_index(&self, idx: u32) -> bool {
         self.handshakes
             .lock()
             .expect("handshakes lock")
+            .by_index
             .contains_key(&idx)
     }
 
@@ -1383,17 +1489,13 @@ impl Handler {
             last_received: Instant::now(),
             last_sent: Instant::now(),
             peer_key,
+            cleanup: None,
         });
         for old in place(s, kp) {
             kps.remove(&old.local_index);
         }
-        debug_assert!(
-            [&s.keypair_current, &s.keypair_prev, &s.keypair_next]
-                .iter()
-                .filter(|k| k.is_some())
-                .count()
-                <= crate::wg::constants::MAX_KEYPAIRS_PER_PEER
-        );
+        s.schedule_cleanup(&mut self.session_ages.lock().expect("session ages"));
+        debug_assert!(s.keys().count() <= crate::wg::constants::MAX_KEYPAIRS_PER_PEER);
         Ok(())
     }
 
@@ -1458,13 +1560,14 @@ impl Handler {
         let next = s.keypair_next.take();
         let old_prev = std::mem::replace(&mut s.keypair_prev, s.keypair_current.take());
         s.keypair_current = next;
-        drop(sess);
         if let Some(old) = old_prev {
             self.keypairs
                 .write()
                 .expect("keypairs lock")
                 .remove(&old.local_index);
         }
+        s.schedule_cleanup(&mut self.session_ages.lock().expect("session ages"));
+        drop(sess);
         // The handshake is complete from our side too, as in the reference
         // (wg_timers_handshake_complete). An attempt of our own still under
         // way, after both ends initiated at once, would otherwise keep
@@ -1620,6 +1723,7 @@ impl Handler {
         self.handshakes
             .lock()
             .expect("handshakes lock")
+            .by_index
             .get(&idx)
             .map(|hs| hs.remote_static)
     }
@@ -1662,13 +1766,8 @@ impl Handler {
                 // Before, expired peers kept their places until someone
                 // removed them, and once they filled the table no newcomer
                 // was ever taken again.
-                let now = Instant::now();
-                let victim = peers
-                    .values()
-                    .filter(|p| p.accepted_unknown)
-                    .filter_map(|p| p.expires_at.filter(|&exp| now > exp).map(|exp| (exp, p)))
-                    .min_by_key(|(exp, _)| *exp)
-                    .map(|(_, p)| p.public_key)
+                let victim = self
+                    .oldest_expired(Instant::now(), Duration::ZERO)
                     .ok_or_else(|| io::Error::other("peer table full"))?;
                 self.take_peer_locked(&mut peers, &victim);
                 evicted = Some(victim);
@@ -1678,7 +1777,7 @@ impl Handler {
         };
         self.notify_timer(due);
         if let Some(victim) = evicted {
-            self.forget_peers(&[victim]);
+            self.notify_removals(&[victim]);
         }
         Ok(())
     }
@@ -2154,7 +2253,7 @@ mod tests {
         handshake(&a, &b);
         let kp_idx = *a.keypairs.read().unwrap().keys().next().unwrap();
         a.initiate_handshake(&c.public_key()).unwrap();
-        let hs_idx = *a.handshakes.lock().unwrap().keys().next().unwrap();
+        let hs_idx = *a.handshakes.lock().unwrap().by_index.keys().next().unwrap();
 
         // Allocation skips both tables (and zero).
         let mut draws = [0, kp_idx, hs_idx, 7].into_iter();
@@ -2163,7 +2262,7 @@ mod tests {
 
         // And an index that is taken anyway, by a race, is refused.
         let hs = |idx| {
-            let mut h = a.handshakes.lock().unwrap()[&hs_idx].clone();
+            let mut h = a.handshakes.lock().unwrap().by_index[&hs_idx].clone();
             h.remote_static = b.public_key();
             h.local_index = idx;
             h
@@ -2171,7 +2270,7 @@ mod tests {
         assert!(a.insert_handshake(kp_idx, hs(kp_idx)).is_err());
         assert!(a.insert_handshake(hs_idx, hs(hs_idx)).is_err());
         assert_eq!(
-            a.handshakes.lock().unwrap()[&hs_idx].remote_static,
+            a.handshakes.lock().unwrap().by_index[&hs_idx].remote_static,
             c.public_key()
         );
         let old = a.keypairs.read().unwrap()[&kp_idx].clone();
@@ -2202,7 +2301,7 @@ mod tests {
         let kp_idx = *a.keypairs.read().unwrap().keys().next().unwrap();
         a.add_peer(c.public_key());
         a.initiate_handshake(&c.public_key()).unwrap();
-        let hs_idx = *a.handshakes.lock().unwrap().keys().next().unwrap();
+        let hs_idx = *a.handshakes.lock().unwrap().by_index.keys().next().unwrap();
         let other = Handler::new(Config::default()).unwrap();
         let mh = crate::wg::MultiHandler::new(vec![a.clone(), other.clone()]).unwrap();
 
@@ -2651,6 +2750,99 @@ mod tests {
         assert!(d >= t + confirm && d <= Instant::now() + confirm, "{d:?}");
     }
 
+    #[test]
+    fn a_replaced_handshake_has_only_one_expiry() {
+        let (a, b) = pair();
+        let peer = b.public_key();
+        for _ in 0..3 {
+            a.initiate_handshake(&peer).unwrap();
+        }
+        let (created, idx) = {
+            let pending = a.handshakes.lock().unwrap();
+            assert_eq!(pending.by_index.len(), 1);
+            assert_eq!(pending.by_peer.len(), 1);
+            assert_eq!(pending.created.len(), 1);
+            *pending.created.first().unwrap()
+        };
+        let last = created + REJECT_AFTER_TIME;
+        let due = last + Duration::from_nanos(1);
+        assert_eq!(a.maintenance_deadline(), Some(due));
+        a.cleanup_handshakes(last);
+        assert!(a.has_handshake_index(idx));
+        a.cleanup_handshakes(due);
+        assert!(!a.has_handshake_index(idx));
+        assert!(!a.handshakes.lock().unwrap().by_peer.contains_key(&peer));
+        assert_eq!(a.maintenance_deadline(), None);
+    }
+
+    #[test]
+    fn promotion_and_cleanup_advance_the_oldest_session_key() {
+        let (a, b) = pair();
+        let peer = b.public_key();
+        let base = Instant::now();
+        let tick = Duration::from_nanos(1);
+        for i in 1..=3 {
+            let kp = Arc::new(Keypair {
+                send_key: [0; CHACHAPOLY_KEY_SIZE],
+                receive_key: [0; CHACHAPOLY_KEY_SIZE],
+                send_counter: AtomicU64::new(0),
+                created: base + Duration::from_secs(i),
+                local_index: i as u32,
+                remote_index: 1,
+                peer_key: peer,
+                is_initiator: false,
+                replay_filter: SlidingWindow::new(),
+            });
+            a.install_responder_keypair(peer, kp.clone()).unwrap();
+            a.received_with_keypair(&kp);
+        }
+        assert!(!a.has_keypair_index(1));
+        let last = base + Duration::from_secs(2) + REJECT_AFTER_TIME;
+        assert_eq!(a.maintenance_deadline(), Some(last + tick));
+        a.cleanup_sessions(last);
+        assert!(a.has_keypair_index(2));
+        a.cleanup_sessions(last + tick);
+        assert!(!a.has_keypair_index(2));
+        let due = last + Duration::from_secs(1) + tick;
+        assert_eq!(a.maintenance_deadline(), Some(due));
+        assert!(a.has_keypair_index(3));
+        // Data just before expiry keeps the empty session until it goes
+        // idle, without postponing removal of its last key.
+        a.sessions
+            .write()
+            .unwrap()
+            .get_mut(&peer)
+            .unwrap()
+            .last_sent = last;
+        a.cleanup_sessions(due);
+        assert!(!a.has_keypair_index(3));
+        let idle = last + REJECT_AFTER_TIME + tick;
+        assert_eq!(a.maintenance_deadline(), Some(idle));
+        a.cleanup_sessions(idle);
+        assert!(a.session_info(&peer).is_none());
+        assert_eq!(a.maintenance_deadline(), None);
+    }
+
+    #[test]
+    fn only_an_expiring_unknown_peer_has_a_pruning_deadline() {
+        let h = Handler::new(Config::default()).unwrap();
+        let key = NoisePublicKey([1; 32]);
+        let at = Instant::now();
+        h.add_unknown_peer(key).unwrap();
+        h.set_peer_expiry(&key, at);
+        let due = at + EXPIRED_PEER_GRACE + Duration::from_nanos(1);
+        assert_eq!(h.next_timer_deadline(), Some(due));
+        h.set_peer_expiry(&key, at + Duration::from_secs(1));
+        h.prune_expired_peers(due);
+        assert!(h.has_peer(&key));
+        assert_eq!(h.next_timer_deadline(), Some(due + Duration::from_secs(1)));
+        h.add_peer_with_psk(key, NoisePresharedKey::zero());
+        h.set_peer_expiry(&key, at);
+        h.prune_expired_peers(due + Duration::from_secs(2));
+        assert!(h.has_peer(&key));
+        assert_eq!(h.next_timer_deadline(), None);
+    }
+
     /// Sent data that draws no reply asks for a handshake exactly
     /// KEEPALIVE_TIMEOUT + REKEY_TIMEOUT later; one never answered is
     /// retried, then abandoned, each at its deadline.
@@ -2790,6 +2982,7 @@ mod tests {
             || h.handshakes
                 .lock()
                 .unwrap()
+                .by_index
                 .values()
                 .any(|hs| hs.remote_static == *peer)
     }
