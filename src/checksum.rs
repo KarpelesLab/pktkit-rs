@@ -9,9 +9,20 @@ use std::net::IpAddr;
 /// assert_eq!(checksum(&[]), 0xFFFF);
 /// ```
 pub fn checksum(data: &[u8]) -> u16 {
-    // Small headers cost less without setting up the bulk loop.
+    // A minimal IPv4 header and the IPv4 and IPv6 pseudo-headers
+    // dominate short inputs. Fixed lengths let the compiler unroll them.
     if data.len() < 64 {
-        return !fold(word_sum(data));
+        #[inline]
+        fn header(data: &[u8]) -> u16 {
+            let (words, _) = data.as_chunks::<4>();
+            !fold(native_sum(words)).to_be()
+        }
+        return match data.len() {
+            20 => header(&data[..20]),
+            12 => header(&data[..12]),
+            40 => header(&data[..40]),
+            _ => !fold(word_sum(data)),
+        };
     }
     // End-around carry makes the high and low halves of a u32 worth
     // the same. Sum in native order so the loop can vectorize, then
@@ -21,9 +32,7 @@ pub fn checksum(data: &[u8]) -> u16 {
     // Even all-ones words fit comfortably between folds, regardless of
     // the size of the original slice.
     for part in words.chunks(1 << 20) {
-        for word in part {
-            sum += u64::from(u32::from_ne_bytes(*word));
-        }
+        sum += native_sum(part);
         sum = (sum & 0xffff_ffff) + (sum >> 32);
     }
     let end = match *tail {
@@ -33,6 +42,14 @@ pub fn checksum(data: &[u8]) -> u16 {
         _ => [0; 4],
     };
     !fold(sum + u64::from(u32::from_ne_bytes(end))).to_be()
+}
+
+#[inline]
+fn native_sum(words: &[[u8; 4]]) -> u64 {
+    words
+        .iter()
+        .map(|w| u64::from(u32::from_ne_bytes(*w)))
+        .sum()
 }
 
 /// Add two 16-bit one's-complement sums with end-around carry.

@@ -160,6 +160,13 @@ fn checksum_benches() {
     bench("checksum/rfc1071_20B", 5_000_000, || {
         black_box(checksum(black_box(header)));
     });
+    let odd = vec![0x5a; 1502];
+    for n in [12, 40, 65, 1501] {
+        let unaligned = &odd[1..=n];
+        bench(&format!("checksum/unaligned_{n}B"), 1_000_000, || {
+            black_box(checksum(black_box(unaligned)));
+        });
+    }
     // Against the 20-byte IP header a recompute is already about this fast, so
     // the incremental path is a wash there. Where it earns its keep is the
     // transport checksum, which covers the whole payload -- compare this
