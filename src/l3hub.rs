@@ -124,7 +124,6 @@ impl L3Hub {
         L3HubHandle {
             hub: Arc::downgrade(self),
             id,
-            closed: Mutex::new(false),
         }
     }
 
@@ -401,11 +400,21 @@ impl L3Hub {
     }
 
     fn disconnect(&self, id: u64) {
-        self.ports.write().unwrap().retain(|p| p.id != id);
-        let mut dr = self.default_route.lock().unwrap();
-        if *dr == Some(id) {
-            *dr = None;
-        }
+        // A client's destructor may emit a TCP reset through the installed
+        // handler, which needs to read the ports again. Retire the port
+        // under the locks but release the device after both are gone.
+        let removed = {
+            let mut ports = self.ports.write().unwrap();
+            let Some(index) = ports.iter().position(|p| p.id == id) else {
+                return;
+            };
+            let mut dr = self.default_route.lock().unwrap();
+            if *dr == Some(id) {
+                *dr = None;
+            }
+            ports.remove(index)
+        };
+        drop(removed);
     }
 }
 
@@ -430,7 +439,6 @@ impl crate::L3Connector for Arc<L3Hub> {
 pub struct L3HubHandle {
     hub: std::sync::Weak<L3Hub>,
     id: u64,
-    closed: Mutex<bool>,
 }
 
 impl core::fmt::Debug for L3HubHandle {
@@ -443,14 +451,9 @@ impl L3HubHandle {
     /// Detach the device from the hub (and clear the default route, if it
     /// was the one). Idempotent; dropping the handle does the same.
     pub fn close(&self) {
-        let mut closed = self.closed.lock().unwrap();
-        if *closed {
-            return;
-        }
         if let Some(hub) = self.hub.upgrade() {
             hub.disconnect(self.id);
         }
-        *closed = true;
     }
 }
 
@@ -497,6 +500,45 @@ mod tests {
         p[12..16].copy_from_slice(&src);
         p[16..20].copy_from_slice(&dst);
         p
+    }
+
+    #[test]
+    fn disconnect_allows_the_last_owner_to_send_from_drop() {
+        struct Client(Arc<L3Hub>, Mutex<Option<L3Handler>>);
+        impl L3Device for Client {
+            fn set_handler(&self, h: L3Handler) {
+                *self.1.lock().unwrap() = Some(h);
+            }
+            fn send(&self, _: &Packet) -> Result<()> {
+                Ok(())
+            }
+            fn addr(&self) -> IpPrefix {
+                IpPrefix::default()
+            }
+            fn set_addr(&self, _: IpPrefix) -> Result<()> {
+                Ok(())
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Client {
+            fn drop(&mut self) {
+                // Fail immediately instead of hanging on a regression.
+                assert!(self.0.ports.try_read().unwrap().is_empty());
+                assert!(self.0.default_route.try_lock().unwrap().is_none());
+                let handler = self.1.get_mut().unwrap().take().unwrap();
+                handler(Packet::from_slice(&v4([10, 0, 0, 1], [10, 0, 0, 2]))).unwrap();
+            }
+        }
+        let hub = Arc::new(L3Hub::new());
+        let dev: Arc<dyn L3Device> = Arc::new(Client(hub.clone(), Mutex::new(None)));
+        let handle = hub.connect_arc(dev.clone());
+        hub.set_default_route(&dev);
+        drop(dev);
+        handle.close();
+        handle.close();
+        assert_eq!(hub.stats().dropped, 1);
     }
 
     #[test]

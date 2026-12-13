@@ -3,7 +3,7 @@ use crate::{Frame, HubCounters, HubStats, L2Device, Result};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// How long a learned address survives without being seen again.
@@ -760,7 +760,6 @@ impl L2Hub {
         L2HubHandle {
             hub: Arc::downgrade(self),
             id,
-            closed: Mutex::new(false),
         }
     }
 
@@ -974,13 +973,19 @@ impl L2Hub {
     }
 
     fn disconnect(&self, id: u64) {
-        {
+        // A device can invoke the hub's handler from Drop. Keep the old
+        // table alive until neither lock is held.
+        let old = {
             let mut guard = self.ports.write().unwrap();
+            if guard.get(id).is_none() {
+                return;
+            }
             let mut list = guard.list.clone();
             list.retain(|p| p.id != id);
-            *guard = PortTable::from_list(list);
-        }
+            std::mem::replace(&mut *guard, PortTable::from_list(list))
+        };
         self.mac_table.write().unwrap().purge_port(id);
+        drop(old);
     }
 }
 
@@ -1004,7 +1009,6 @@ impl crate::L2Connector for Arc<L2Hub> {
 pub struct L2HubHandle {
     hub: std::sync::Weak<L2Hub>,
     id: u64,
-    closed: Mutex<bool>,
 }
 
 impl core::fmt::Debug for L2HubHandle {
@@ -1016,14 +1020,9 @@ impl core::fmt::Debug for L2HubHandle {
 impl L2HubHandle {
     /// Detach the device from the hub. Idempotent.
     pub fn close(&self) {
-        let mut closed = self.closed.lock().unwrap();
-        if *closed {
-            return;
-        }
         if let Some(hub) = self.hub.upgrade() {
             hub.disconnect(self.id);
         }
-        *closed = true;
     }
 }
 
@@ -1056,6 +1055,35 @@ mod tests {
         fn close(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn disconnect_drops_the_device_outside_hub_locks() {
+        struct Probe(Arc<L2Hub>);
+        impl L2Device for Probe {
+            fn set_handler(&self, _: L2Handler) {}
+            fn send(&self, _: &Frame) -> Result<()> {
+                Ok(())
+            }
+            fn hw_addr(&self) -> MacAddr {
+                MacAddr::default()
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(self.0.ports.try_read().unwrap().list.is_empty());
+                assert!(self.0.mac_table.try_write().is_ok());
+                self.0.forward(Frame::from_slice(&[0; 14]), 0);
+            }
+        }
+        let hub = Arc::new(L2Hub::new());
+        let handle = hub.connect(Probe(hub.clone()));
+        handle.close();
+        handle.close();
+        assert_eq!(hub.stats().dropped, 1);
     }
 
     #[test]
