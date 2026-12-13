@@ -13,6 +13,7 @@
 //!   data channel kept for the transition window.
 //! - Data channel: AES-256/128-GCM (AEAD) and AES-CBC + HMAC.
 //! - Replay window, PKCS#7 padding, control-packet framing.
+//! - [`PeerConfig`] pushes net30 or subnet addressing, routes, and DNS.
 //! - On native targets, a UDP and TCP `Server` and a per-peer `Adapter`
 //!   over an `L3Connector` (tun) or `L2Connector` (tap).
 //!
@@ -25,8 +26,6 @@
 //! - tls-crypt / tls-auth HMAC wrapping of control packets. Without it
 //!   anyone can send a hard reset from a client's address; see
 //!   [`Peer`] for how such resets are kept from disturbing a session.
-//! - PUSH_REPLY options beyond ifconfig, ping / ping-restart, cipher and
-//!   comp-lzo (no routes, DNS, or `topology subnet`).
 //! - P_DATA_V2 / peer-id, and the CHACHA20-POLY1305 data cipher.
 
 #[cfg(not(target_family = "wasm"))]
@@ -58,6 +57,6 @@ pub(crate) use opcode::Opcode;
 // For the fuzz body, which parses the options string on its own.
 #[cfg(feature = "fuzzing")]
 pub(crate) use options::Options;
-pub use peer::{AuthInfo, AuthRequest, OnAuth, Peer, PeerConfig, PeerOutput, PeerTimers};
+pub use peer::{AuthInfo, AuthRequest, OnAuth, Peer, PeerConfig, PeerOutput, PeerTimers, Topology};
 #[cfg(not(target_family = "wasm"))]
 pub use server::{OnConnect, OnData, OnDisconnect, Server, ServerConfig};

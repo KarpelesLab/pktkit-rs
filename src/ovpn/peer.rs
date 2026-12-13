@@ -133,6 +133,18 @@ fn wipe_string(s: &mut str) {
     crate::zeroize::zeroize(unsafe { s.as_bytes_mut() });
 }
 
+/// Addressing mode for a tun client. A tap client always receives the
+/// address and mask.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Topology {
+    /// Point-to-point addressing with a peer address (OpenVPN's net30).
+    #[default]
+    Net30,
+    /// All clients share a subnet. Push the mask and a route gateway.
+    Subnet,
+}
+
 /// IP configuration the server pushes back to an authenticated client.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -144,9 +156,9 @@ pub struct PeerConfig {
     /// In tap mode it is the only address the client's ARP and IPv6
     /// neighbour discovery may claim (see `Adapter`).
     pub ip: std::net::IpAddr,
-    /// Peer/gateway address used in the net30 topology push (tun mode).
+    /// Point-to-point peer address, or the subnet's route gateway.
     pub gateway: std::net::IpAddr,
-    /// Netmask string used for tap-mode ifconfig.
+    /// Netmask used with a tap device or [`Topology::Subnet`].
     pub mask: std::net::IpAddr,
     /// Prefix length for the per-peer device address.
     pub prefix_len: u8,
@@ -157,16 +169,27 @@ pub struct PeerConfig {
     /// [`L3Hub`](crate::L3Hub), so traffic to these networks goes to the
     /// client. These prefixes are not pushed to the client.
     pub iroutes: Vec<crate::IpPrefix>,
+    /// Tun addressing mode, [`Topology::Net30`] by default.
+    pub topology: Topology,
+    /// Networks the client should reach through this VPN, pushed as
+    /// `route` (IPv4) or `route-ipv6`. Empty by default.
+    pub routes: Vec<crate::IpPrefix>,
+    /// DNS resolvers pushed as `dhcp-option DNS`. Applying these settings
+    /// depends on the client and platform. Empty by default.
+    pub dns: Vec<std::net::IpAddr>,
 }
 
 setters! {
     PeerConfig {
         set iroutes: Vec<crate::IpPrefix>;
+        set topology: Topology;
+        set routes: Vec<crate::IpPrefix>;
+        set dns: Vec<std::net::IpAddr>;
     }
 }
 
 impl PeerConfig {
-    /// Every field is required; see each for what it does.
+    /// Start with net30 addressing and no additional routes or DNS servers.
     pub fn new(
         ip: std::net::IpAddr,
         gateway: std::net::IpAddr,
@@ -179,6 +202,9 @@ impl PeerConfig {
             mask,
             prefix_len,
             iroutes: Vec::new(),
+            topology: Topology::default(),
+            routes: Vec::new(),
+            dns: Vec::new(),
         }
     }
 }
@@ -1705,24 +1731,25 @@ impl Session {
                 if self.push_reply_until.is_some_and(|t| now < t) {
                     continue;
                 }
-                let reply = self.build_push_reply();
-                self.primary
-                    .tls()?
-                    .send(reply.as_bytes())
-                    .map_err(|e| invalid(format!("tls push reply: {e:?}")))?;
+                for reply in self.build_push_reply() {
+                    self.primary
+                        .tls()?
+                        .send(reply.as_bytes())
+                        .map_err(|e| invalid(format!("tls push reply: {e:?}")))?;
+                }
                 self.push_reply_until = now.checked_add(PUSH_REPLY_HOLDOFF);
             }
         }
         Ok(())
     }
 
-    fn build_push_reply(&self) -> String {
-        let cfg = self.peer_cfg.as_ref();
-        let (ip, gw_or_mask) = match cfg {
-            Some(c) if self.layer == 2 => (c.ip.to_string(), c.mask.to_string()),
-            Some(c) => (c.ip.to_string(), c.gateway.to_string()),
-            None => ("0.0.0.0".to_string(), "0.0.0.0".to_string()),
-        };
+    fn build_push_reply(&self) -> Vec<String> {
+        // Separate complete options into NUL-terminated bundles, as in
+        // OpenVPN's push.c. Never split an option across messages.
+        const MAX: usize = 1024;
+        const MORE: &str = ",push-continuation 2\0";
+        let cfg = self.peer_cfg.as_ref().expect("authenticated session");
+        let mut bundles = Vec::new();
         let mut reply = String::from("PUSH_REPLY");
         let t = &self.timers;
         if !t.keepalive_interval.is_zero() {
@@ -1734,8 +1761,48 @@ impl Session {
         if let Some(c) = self.pushed_cipher {
             reply += &format!(",cipher {c}");
         }
-        reply += &format!(",comp-lzo no,topology net30,ifconfig {ip} {gw_or_mask}\0");
-        reply
+        reply += ",comp-lzo no";
+        let subnet = self.layer == 3 && cfg.topology == Topology::Subnet;
+        if subnet {
+            reply += &format!(",topology subnet,route-gateway {}", cfg.gateway);
+        } else {
+            reply += ",topology net30";
+        }
+        let second = if self.layer == 2 || subnet {
+            cfg.mask
+        } else {
+            cfg.gateway
+        };
+        reply += &format!(",ifconfig {} {second}", cfg.ip);
+        let mut push = |option: String| {
+            if reply.len() + option.len() + MORE.len() > MAX {
+                reply += MORE;
+                bundles.push(std::mem::replace(&mut reply, String::from("PUSH_REPLY")));
+            }
+            reply += &option;
+        };
+        for route in &cfg.routes {
+            let net = route.masked();
+            if net.is_v4() {
+                let mask = std::net::Ipv4Addr::from(
+                    u32::MAX
+                        .checked_shl(32 - u32::from(net.bits()))
+                        .unwrap_or(0),
+                );
+                push(format!(",route {} {mask}", net.addr()));
+            } else {
+                push(format!(",route-ipv6 {net}"));
+            }
+        }
+        for dns in &cfg.dns {
+            push(format!(",dhcp-option DNS {dns}"));
+        }
+        if !bundles.is_empty() {
+            reply += ",push-continuation 1";
+        }
+        reply.push('\0');
+        bundles.push(reply);
+        bundles
     }
 
     /// Derive the 256-byte key expansion via the TLS-1.0 PRF and split it into
@@ -2131,6 +2198,56 @@ mod tests {
         assert!(info.password.bytes().all(|b| b == 0));
         assert_eq!(info.username, "alice");
         assert!(!format!("{info:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn push_options_are_typed_and_large_lists_are_split() {
+        let mut p = keyed_peer();
+        let s = p.active.as_mut().unwrap();
+        let mut cfg = PeerConfig::new(
+            "10.8.0.2".parse().unwrap(),
+            "10.8.0.1".parse().unwrap(),
+            "255.255.255.0".parse().unwrap(),
+            24,
+        );
+        s.peer_cfg = Some(cfg.clone());
+        let replies = s.build_push_reply();
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].ends_with(",topology net30,ifconfig 10.8.0.2 10.8.0.1\0"));
+        cfg = cfg
+            .topology(Topology::Subnet)
+            .routes(vec![
+                "192.168.2.42/24".parse().unwrap(),
+                "2001:db8::5/64".parse().unwrap(),
+            ])
+            .dns(vec![
+                "10.8.0.1".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ]);
+        s.peer_cfg = Some(cfg.clone());
+        let replies = s.build_push_reply();
+        assert!(replies[0].ends_with(concat!(
+            ",topology subnet,route-gateway 10.8.0.1,ifconfig 10.8.0.2 255.255.255.0",
+            ",route 192.168.2.0 255.255.255.0,route-ipv6 2001:db8::/64",
+            ",dhcp-option DNS 10.8.0.1,dhcp-option DNS 2001:db8::1\0"
+        )));
+        cfg.routes = vec!["0.0.0.0/0".parse().unwrap(); 200];
+        s.peer_cfg = Some(cfg);
+        let replies = s.build_push_reply();
+        assert!(replies.len() > 1);
+        for reply in &replies[..replies.len() - 1] {
+            assert!(reply.ends_with(",push-continuation 2\0"));
+        }
+        assert!(replies.last().unwrap().ends_with(",push-continuation 1\0"));
+        assert!(
+            replies
+                .iter()
+                .all(|s| s.len() <= 1024 && s.starts_with("PUSH_REPLY,"))
+        );
+        assert_eq!(
+            replies.concat().matches(",route 0.0.0.0 0.0.0.0").count(),
+            200
+        );
     }
 
     #[test]
