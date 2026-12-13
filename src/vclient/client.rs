@@ -46,6 +46,22 @@ pub struct ClientConfig {
     /// By default the host's UDP and TCP sockets are used. When this is
     /// enabled, DNS failures never cause fallback to the host network.
     pub virtual_dns: bool,
+    /// Trusted root certificates for HTTPS, one DER-encoded X.509 certificate
+    /// per entry. The `https` feature requires explicit trust anchors. With
+    /// this list empty, HTTPS requests fail before DNS or TCP is attempted.
+    ///
+    /// ```no_run
+    /// use pktkit::vclient::{Client, ClientConfig};
+    /// # fn example() -> std::io::Result<()> {
+    /// let client = Client::new(ClientConfig::default()
+    ///     .prefix("192.0.2.1/24".parse().unwrap())
+    ///     .tls_roots(vec![std::fs::read("ca.der")?]));
+    /// // Connect the client to a virtual network before sending the request.
+    /// let response = client.http_get("https://192.0.2.2/")?;
+    /// # Ok(()) }
+    /// ```
+    #[cfg(all(feature = "https", not(target_family = "wasm")))]
+    pub tls_roots: Vec<Vec<u8>>,
     /// The MTU of the link the client sends on, 1500 when unset. TCP sizes
     /// its segments for it: the MSS a connection advertises, and the most
     /// it sends with, is this less 40 bytes of IPv4 and TCP headers (60
@@ -75,6 +91,13 @@ setters! {
         set virtual_dns: bool;
         some mtu: u32;
         set tcp: Tuning;
+    }
+}
+
+#[cfg(all(feature = "https", not(target_family = "wasm")))]
+setters! {
+    ClientConfig {
+        set tls_roots: Vec<Vec<u8>>;
     }
 }
 
@@ -253,6 +276,11 @@ impl Client {
         let local_ip = self.local_ip_for(addr)?;
         self.tcp
             .dial(local_ip, addr, Duration::from_secs(10), Some(data))
+    }
+
+    #[cfg(all(feature = "https", not(target_family = "wasm")))]
+    pub(super) fn tls_roots(&self) -> Vec<Vec<u8>> {
+        self.cfg.lock().unwrap().tls_roots.clone()
     }
 
     /// Replace the DNS servers `resolve` queries.

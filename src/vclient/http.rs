@@ -1,12 +1,11 @@
 //! Minimal HTTP/1.1 client over the virtual network.
 //!
-//! Hand-rolled — no third-party HTTP crate. Supports GET/POST with a request
-//! builder, and parses status line, headers, and body (Content-Length and
-//! `Transfer-Encoding: chunked`). TLS is out of scope (the virtual network is
-//! the security boundary); this is plain HTTP suitable for talking to
-//! services reachable through the tunnel. The connection crosses the virtual
-//! network, but a host name is resolved first with
-//! [`Client::resolve`], over the host or virtual network as configured.
+//! HTTP/1.1 GET/POST with content-length, chunked and EOF-delimited
+//! response bodies. The `https` feature adds TLS with explicit trust roots.
+//! Names are resolved via [`Client::resolve`] on the configured network.
+
+#[cfg(feature = "https")]
+mod tls;
 
 use super::Client;
 use crate::time::Instant;
@@ -52,6 +51,7 @@ impl Response {
 #[derive(Debug, Clone)]
 pub struct Request {
     method: String,
+    secure: bool,
     host: String,
     port: u16,
     path: String,
@@ -70,7 +70,9 @@ pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_RESPONSE_BODY: usize = 64 << 20;
 
 impl Request {
-    /// Start a GET request to `url` (form: `http://host[:port]/path`).
+    /// Start a GET request to `http://host[:port]/path` or, with the
+    /// `https` feature and `ClientConfig::tls_roots`, an `https://` URL.
+    /// TLS authenticates the host in the URL, even when overriding `Host`.
     pub fn get(url: &str) -> io::Result<Request> {
         Self::new("GET", url)
     }
@@ -86,6 +88,7 @@ impl Request {
         let (host, port, path) = parse_http_url(url)?;
         Ok(Request {
             method: method.to_string(),
+            secure: url.starts_with("https://"),
             host,
             port,
             path,
@@ -149,7 +152,11 @@ impl Request {
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("host"))
         {
-            let _ = write!(out, "Host: {}\r\n", host_header(&self.host, self.port));
+            let _ = write!(
+                out,
+                "Host: {}\r\n",
+                host_header(&self.host, self.port, self.secure)
+            );
         }
         let framing = |what: &str| {
             io::Error::new(
@@ -197,6 +204,43 @@ impl Request {
     }
 }
 
+/// Both TLS and plain HTTP use one deadline for all TCP operations, including
+/// partial writes. A peer trickling data must not extend the request timeout.
+struct Transport {
+    conn: super::TcpConn,
+    deadline: Option<Instant>,
+}
+
+fn timed_out(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out")
+    } else {
+        e
+    }
+}
+
+impl Transport {
+    fn remaining(&self) -> io::Result<Option<Duration>> {
+        super::time_left(self.deadline, "HTTP request timed out")
+    }
+
+    fn send(&self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            self.conn.set_write_timeout(self.remaining()?);
+            match self.conn.write(bytes).map_err(timed_out)? {
+                0 => return Err(io::ErrorKind::WriteZero.into()),
+                n => bytes = &bytes[n..],
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.conn.set_read_timeout(self.remaining()?);
+        self.conn.read(buf).map_err(timed_out)
+    }
+}
+
 impl Client {
     /// Perform an HTTP request over the virtual network, resolving the host
     /// via the configured DNS servers (or using a literal IP).
@@ -207,6 +251,11 @@ impl Client {
     pub fn http(&self, req: &Request) -> io::Result<Response> {
         // A request that cannot be sent is refused before any lookup or dial.
         let wire = req.serialize()?;
+        #[cfg(feature = "https")]
+        let config = req
+            .secure
+            .then(|| tls::config(&req.host, self.tls_roots()))
+            .transpose()?;
         let addrs = match req.host.parse::<IpAddr>() {
             Ok(ip) => vec![ip],
             Err(_) => self.resolve(&req.host)?,
@@ -215,29 +264,10 @@ impl Client {
         // A timeout too long for an Instant to reach (`Duration::MAX`)
         // would panic when added: it is no deadline at all.
         let deadline = Instant::now().checked_add(req.timeout);
-        let remaining = || super::time_left(deadline, "HTTP request timed out");
-        // A timed-out read or write reports WouldBlock, as std's do.
-        let timed_out = |e: io::Error| {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                io::Error::new(io::ErrorKind::TimedOut, "HTTP request timed out")
-            } else {
-                e
-            }
+        let stream = Transport {
+            conn: self.dial_any(&addrs, req.port, deadline)?,
+            deadline,
         };
-
-        let conn = self.dial_any(&addrs, req.port, deadline)?;
-        // Not `write_all`: a write that hits its timeout returns what it
-        // got out so far, and the next would start a timeout of its own, so
-        // a peer that keeps its window just ajar could stretch the send
-        // forever. Each write gets only what is left of the deadline.
-        let mut sent = 0;
-        while sent < wire.len() {
-            conn.set_write_timeout(remaining()?);
-            match conn.write(&wire[sent..]).map_err(timed_out)? {
-                0 => return Err(io::ErrorKind::WriteZero.into()),
-                n => sent += n,
-            }
-        }
 
         // Read until the response's own framing says it is complete, or to
         // EOF when it has none (we ask for `Connection: close`).
@@ -245,10 +275,14 @@ impl Client {
             req.method.eq_ignore_ascii_case("HEAD"),
             req.max_response_body,
         );
+        #[cfg(feature = "https")]
+        if let Some(config) = config {
+            return tls::exchange(&config, stream, &wire, reader);
+        }
+        stream.send(&wire)?;
         let mut buf = [0u8; 16 * 1024];
         loop {
-            conn.set_read_timeout(remaining()?);
-            let n = conn.read(&mut buf).map_err(timed_out)?;
+            let n = stream.read(&mut buf)?;
             if n == 0 {
                 return reader.finish();
             }
@@ -301,12 +335,22 @@ impl Client {
 // --- URL + response parsing ------------------------------------------------
 
 fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| {
-        io::Error::new(
+    let (rest, default_port) = if let Some(rest) = url.strip_prefix("http://") {
+        (rest, 80)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        if !cfg!(feature = "https") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HTTPS requires the https feature",
+            ));
+        }
+        (rest, 443)
+    } else {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "only http:// URLs are supported",
-        )
-    })?;
+            "unsupported URL scheme",
+        ));
+    };
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("bad URL: {what}"));
     // A URI has no spaces or control characters (RFC 3986 §2); here they
     // would land in the request line and the Host field, where a line break
@@ -346,7 +390,7 @@ fn parse_http_url(url: &str) -> io::Result<(String, u16, String)> {
     }
     // An empty port means the default (RFC 3986 §3.2.3).
     let port = match port {
-        "" => 80,
+        "" => default_port,
         p => p.parse().map_err(|_| bad("invalid port"))?,
     };
     Ok((host.to_string(), port, path))
@@ -360,13 +404,14 @@ fn is_tchar(b: u8) -> bool {
 
 /// The Host header for `host:port` (RFC 9112 §3.2): the port only when it is
 /// not the default, and an IPv6 literal in brackets.
-fn host_header(host: &str, port: u16) -> String {
+fn host_header(host: &str, port: u16, secure: bool) -> String {
     let host = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.to_string()
     };
-    if port == 80 {
+    let default_port = if secure { 443 } else { 80 };
+    if port == default_port {
         host
     } else {
         format!("{host}:{port}")
@@ -851,7 +896,14 @@ mod tests {
             parse_http_url("http://10.0.0.1:8080").unwrap(),
             ("10.0.0.1".into(), 8080, "/".into())
         );
+        #[cfg(not(feature = "https"))]
         assert!(parse_http_url("https://x/").is_err());
+        #[cfg(feature = "https")]
+        assert_eq!(
+            parse_http_url("https://x/").unwrap(),
+            ("x".into(), 443, "/".into())
+        );
+        assert!(parse_http_url("ftp://x/").is_err());
     }
 
     #[test]

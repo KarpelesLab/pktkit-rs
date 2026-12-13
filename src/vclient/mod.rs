@@ -14,6 +14,10 @@
 - [`Resolver`] and [`Client::resolve`] query A and AAAA records over host or virtual sockets.
 - [`Client::http_get`] and [`Client::http`] exchange HTTP/1.1 [`Request`]s and [`Response`]s."
 )]
+#![cfg_attr(
+    all(feature = "https", not(target_family = "wasm")),
+    doc = "- With the `https` feature, supply DER certificates in [`ClientConfig::tls_roots`] to authenticate HTTPS servers."
+)]
 //!
 //! # wasm32
 //!
