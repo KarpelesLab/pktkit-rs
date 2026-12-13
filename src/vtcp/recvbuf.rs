@@ -293,14 +293,36 @@ impl RecvBuf {
         let (lo, hi) = (self.off(seq), self.off(end));
         // The ranges touching [seq, end): the one starting at or before it,
         // if it reaches that far, and any starting inside it or at its end.
-        let mut keys: Vec<u64> = Vec::new();
-        if let Some((&k, e)) = self.ooo.range(..=lo).next_back()
-            && k + e.data.len() as u64 >= lo
+        let left = self
+            .ooo
+            .range(..=lo)
+            .next_back()
+            .map(|(&k, e)| (k, k + e.data.len() as u64))
+            .filter(|&(_, end)| end >= lo);
+        let mut following = self.ooo.range(lo + 1..=hi).map(|(&k, _)| k);
+        let right = following.next();
+        // A train of segments behind a gap usually grows one range at
+        // either end. Avoid scratch vectors and keep the existing deque.
+        // A bridge between two ranges still needs the full merge below.
+        if let (Some((key, end)), None) = (left, right)
+            && end == lo
         {
-            keys.push(k);
+            self.ooo.get_mut(&key).unwrap().data.extend(data);
+            self.ooo_mem += data.len();
+            return;
         }
-        keys.extend(self.ooo.range(lo + 1..=hi).map(|(&k, _)| k));
-        if keys.is_empty() {
+        if left.is_none() && right == Some(hi) {
+            let mut e = self.ooo.remove(&hi).unwrap();
+            e.data.reserve(data.len());
+            for &byte in data.iter().rev() {
+                e.data.push_front(byte);
+            }
+            e.seq = seq;
+            self.ooo.insert(lo, e);
+            self.ooo_mem += data.len();
+            return;
+        }
+        if left.is_none() && right.is_none() {
             let e = OooEntry {
                 seq,
                 data: data.iter().copied().collect(),
@@ -309,6 +331,12 @@ impl RecvBuf {
             self.ooo.insert(lo, e);
             return;
         }
+        let keys: Vec<_> = left
+            .map(|(k, _)| k)
+            .into_iter()
+            .chain(right)
+            .chain(following)
+            .collect();
         let mut touching: Vec<OooEntry> = Vec::with_capacity(keys.len());
         for k in keys {
             let e = self.ooo.remove(&k).expect("key just found");
@@ -566,6 +594,33 @@ mod tests {
         let mut buf = [0u8; 16];
         let read = r.read(&mut buf);
         assert_eq!(&buf[..read], b"helloworld");
+    }
+
+    #[test]
+    fn extend_and_join_out_of_order_ranges_across_wrap() {
+        let start = u32::MAX - 4;
+        let seq = |n| start.wrapping_add(n);
+        let mut r = RecvBuf::new(start, 1024);
+        for (offset, bytes) in [(3, b"de"), (1, b"bc"), (5, b"fg"), (9, b"jk")] {
+            assert_eq!(r.insert(seq(offset), bytes), 0);
+            assert_eq!(r.take_dup(), None);
+        }
+        assert_eq!(r.ooo_mem, 8 + 2 * RANGE_OVERHEAD);
+        assert_eq!(r.insert(seq(7), b"hi"), 0);
+        assert_eq!(r.take_dup(), None);
+        assert_eq!(r.ooo_mem, 10 + RANGE_OVERHEAD);
+        assert_eq!(
+            r.sack_blocks(),
+            [SackBlock {
+                left: seq(1),
+                right: seq(11)
+            }]
+        );
+        assert_eq!(r.insert(start, b"a"), 1);
+        assert_eq!(r.ooo_mem, 0);
+        let mut bytes = [0; 11];
+        assert_eq!(r.read(&mut bytes), 11);
+        assert_eq!(&bytes, b"abcdefghijk");
     }
 
     #[test]
