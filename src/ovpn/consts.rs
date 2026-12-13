@@ -14,6 +14,7 @@ pub enum CipherCryptoAlg {
     #[default]
     None = 0,
     Aes = 1,
+    ChaCha20 = 2,
 }
 
 /// Cipher block mode.
@@ -24,6 +25,7 @@ pub enum CipherBlockMethod {
     None = 0,
     Cbc = 1,
     Gcm = 2,
+    Poly1305 = 3,
 }
 
 pub const AES: CipherCryptoAlg = CipherCryptoAlg::Aes;
@@ -35,6 +37,7 @@ impl fmt::Display for CipherCryptoAlg {
         match self {
             CipherCryptoAlg::None => f.write_str("none"),
             CipherCryptoAlg::Aes => f.write_str("AES"),
+            CipherCryptoAlg::ChaCha20 => f.write_str("CHACHA20"),
         }
     }
 }
@@ -45,6 +48,7 @@ impl fmt::Display for CipherBlockMethod {
             CipherBlockMethod::None => f.write_str("NONE"),
             CipherBlockMethod::Cbc => f.write_str("CBC"),
             CipherBlockMethod::Gcm => f.write_str("GCM"),
+            CipherBlockMethod::Poly1305 => f.write_str("POLY1305"),
         }
     }
 }

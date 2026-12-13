@@ -2,12 +2,13 @@
 //!
 //! Two cipher families are supported, both keyed from [`PeerKeys`]:
 //!
-//! - **AES-GCM** (AEAD). Wire format: `[opcode:1][pid:4][tag:16][ciphertext..]`.
+//! - **AES-GCM and ChaCha20-Poly1305** (AEAD). Wire format:
+//!   `[header][pid:4][tag:16][ciphertext..]`.
 //!   The nonce is `pid(4) || implicit_iv(8)` where the implicit IV is taken
-//!   from the per-direction HMAC key. The 4-byte packet ID is the AAD. This is
-//!   the modern happy path and is fully implemented.
+//!   from the per-direction HMAC key. The packet ID is authenticated. V2
+//!   also authenticates the opcode, key id and 24-bit peer id.
 //! - **AES-CBC + HMAC** (encrypt-then-MAC: the HMAC covers IV and ciphertext).
-//!   Wire format: `[opcode:1][hmac:N][iv:16][ct..]` where the ciphertext
+//!   Wire format: `[header][hmac:N][iv:16][ct..]` where the ciphertext
 //!   encrypts `[pid:4][compression:1][payload..]` PKCS#7-padded -- OpenVPN
 //!   frames for compression first and then prepends the packet id.
 //!
@@ -17,7 +18,7 @@
 
 use std::io;
 
-use purecrypto::cipher::{Aes128, Aes128Gcm, Aes256, Aes256Gcm, Cbc};
+use purecrypto::cipher::{Aes128, Aes128Gcm, Aes256, Aes256Gcm, Cbc, ChaCha20Poly1305};
 use purecrypto::hash::{Hmac, Mac, Sha1, Sha224, Sha256, Sha384, Sha512};
 
 use super::consts::OPENVPN_PING;
@@ -52,7 +53,7 @@ fn cipher_key_bytes(opts: &Options) -> usize {
 /// Encrypt `payload` into a full data packet (including the opcode byte), using
 /// the per-peer keys, options, and a monotonically increasing packet ID.
 ///
-/// `rng` fills the CBC IV with cryptographic randomness; ignored for GCM.
+/// `rng` fills the CBC IV with cryptographic randomness; ignored for AEAD.
 pub fn encrypt(
     opts: &Options,
     keys: &PeerKeys,
@@ -62,28 +63,31 @@ pub fn encrypt(
     rng: impl FnOnce(&mut [u8]) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
     check_supported(opts)?;
-    if opts.cipher_block == CipherBlockMethod::Gcm {
-        return encrypt_gcm(opts, keys, key_id, pid, payload);
+    let mut out = Vec::with_capacity(4 + 4 + AEAD_TAG + 1 + payload.len());
+    if let Some(id) = opts.peer_id {
+        out.push(Opcode::DATA_V2.to_byte(key_id));
+        out.extend_from_slice(&id);
+    } else {
+        out.push(Opcode::DATA_V1.to_byte(key_id));
     }
-    encrypt_cbc(opts, keys, key_id, pid, payload, rng)
+    if opts.cipher_block == CipherBlockMethod::Cbc {
+        return encrypt_cbc(opts, keys, out, pid, payload, rng);
+    }
+    encrypt_aead(opts, keys, out, pid, payload)
 }
 
-/// Refuse a data channel this implementation will not run: anything but
-/// AES, and AES-CBC without an HMAC. OpenVPN would allow both (`cipher
-/// none`, `auth none`) with a warning; here they would mean an unencrypted
-/// or unauthenticated tunnel, so they are a policy error.
+/// Reject unencrypted data, unauthenticated CBC and unsupported cipher
+/// combinations before any key material is used.
 pub(crate) fn check_supported(opts: &Options) -> io::Result<()> {
-    if opts.cipher_crypto != CipherCryptoAlg::Aes {
-        return Err(invalid("refusing an unencrypted data channel"));
-    }
-    match opts.cipher_block {
-        CipherBlockMethod::Gcm => Ok(()),
-        CipherBlockMethod::Cbc if opts.auth == AuthHash::Unsupported => {
-            Err(invalid("unsupported HMAC digest for AES-CBC"))
-        }
-        CipherBlockMethod::Cbc if opts.auth != AuthHash::None => Ok(()),
-        CipherBlockMethod::Cbc => Err(invalid("refusing AES-CBC without an HMAC")),
-        CipherBlockMethod::None => Err(invalid("no cipher mode")),
+    match (opts.cipher_crypto, opts.cipher_block, opts.cipher_size) {
+        (CipherCryptoAlg::ChaCha20, CipherBlockMethod::Poly1305, 256)
+        | (CipherCryptoAlg::Aes, CipherBlockMethod::Gcm, 128 | 256) => Ok(()),
+        (CipherCryptoAlg::Aes, CipherBlockMethod::Cbc, 128 | 256) => match opts.auth {
+            AuthHash::Unsupported => Err(invalid("unsupported HMAC digest for AES-CBC")),
+            AuthHash::None => Err(invalid("refusing AES-CBC without an HMAC")),
+            _ => Ok(()),
+        },
+        _ => Err(invalid("unsupported or missing data cipher")),
     }
 }
 
@@ -96,100 +100,91 @@ pub fn decrypt<'a>(
     data: &'a mut [u8],
 ) -> io::Result<Option<Decrypted<'a>>> {
     check_supported(opts)?;
-    // GCM has no separate digest, whatever `auth` the client's options named.
-    if opts.cipher_block == CipherBlockMethod::Gcm {
-        return decrypt_gcm(opts, keys, data);
+    let first = *data.first().ok_or_else(|| invalid("empty data packet"))?;
+    let header = match (Opcode::from_byte(first).0, opts.peer_id) {
+        (Opcode::DATA_V1, None) => 1,
+        (Opcode::DATA_V2, Some(id)) if data.get(1..4) == Some(&id[..]) => 4,
+        _ => return Err(invalid("unexpected data header or peer id")),
+    };
+    if opts.cipher_block == CipherBlockMethod::Cbc {
+        return decrypt_cbc(opts, keys, &mut data[header..]);
     }
-    decrypt_cbc(opts, keys, data)
+    decrypt_aead(opts, keys, data, header)
 }
 
-// --- GCM --------------------------------------------------------------------
+// --- AEAD -------------------------------------------------------------------
 
-/// GCM nonce size is 12 bytes; the first 4 are the packet ID and the remaining
-/// 8 are the implicit IV taken from the HMAC key.
-const GCM_NONCE: usize = 12;
-const GCM_TAG: usize = 16;
+const AEAD_TAG: usize = 16;
 
-fn encrypt_gcm(
+/// The explicit IV is the packet ID. The rest is derived from the
+/// directional key material and never goes on the wire.
+fn nonce(pid: u32, hmac: &[u8]) -> [u8; 12] {
+    let mut iv = [0u8; 12];
+    iv[..4].copy_from_slice(&pid.to_be_bytes());
+    iv[4..].copy_from_slice(&hmac[..8]);
+    iv
+}
+
+fn encrypt_aead(
     opts: &Options,
     keys: &PeerKeys,
-    key_id: u8,
+    mut out: Vec<u8>,
     pid: u32,
     payload: &[u8],
 ) -> io::Result<Vec<u8>> {
-    let nbytes = cipher_key_bytes(opts);
-
-    // Build nonce = pid(4) || implicit_iv(8 from hmac_encrypt).
-    let mut nonce = [0u8; GCM_NONCE];
-    nonce[0..4].copy_from_slice(&pid.to_be_bytes());
-    nonce[4..].copy_from_slice(&keys.hmac_encrypt[..GCM_NONCE - 4]);
-
-    let ad = pid.to_be_bytes();
-
-    // Plaintext = [compression?:1][payload..].
-    let mut pt = Vec::with_capacity(payload.len() + 1);
-    if opts.compression_framing() {
-        pt.push(COMP_NONE);
-    }
-    pt.extend_from_slice(payload);
-
-    let tag = gcm_seal_in_place(&keys.cipher_encrypt[..nbytes], &nonce, &ad, &mut pt)?;
-
-    // Output: [opcode:1][pid:4][tag:16][ciphertext..].
-    let mut out = Vec::with_capacity(1 + 4 + GCM_TAG + pt.len());
-    out.push(Opcode::DATA_V1.to_byte(key_id));
+    let iv = nonce(pid, &keys.hmac_encrypt);
+    let ad_start = if opts.peer_id.is_some() { 0 } else { 1 };
     out.extend_from_slice(&pid.to_be_bytes());
-    out.extend_from_slice(&tag);
-    out.extend_from_slice(&pt);
+    let tag_start = out.len();
+    out.resize(tag_start + AEAD_TAG, 0);
+    if opts.compression_framing() {
+        out.push(COMP_NONE);
+    }
+    out.extend_from_slice(payload);
+    let (prefix, body) = out.split_at_mut(tag_start);
+    let ad = &prefix[ad_start..];
+    let (wire_tag, pt) = body.split_at_mut(AEAD_TAG);
+    let key = &keys.cipher_encrypt[..cipher_key_bytes(opts)];
+    let tag = match opts.cipher_crypto {
+        CipherCryptoAlg::ChaCha20 => ChaCha20Poly1305::new(&fixed(key)?).encrypt(&iv, ad, pt),
+        _ if key.len() == 16 => Aes128Gcm::new(Aes128::new(&fixed(key)?)).encrypt(&iv, ad, pt),
+        _ => Aes256Gcm::new(Aes256::new(&fixed(key)?)).encrypt(&iv, ad, pt),
+    };
+    wire_tag.copy_from_slice(&tag);
     Ok(out)
 }
 
-fn decrypt_gcm<'a>(
+fn decrypt_aead<'a>(
     opts: &Options,
     keys: &PeerKeys,
     data: &'a mut [u8],
+    header: usize,
 ) -> io::Result<Option<Decrypted<'a>>> {
-    // Minimum: opcode(1) + pid(4) + tag(16) = 21.
-    if data.len() < 21 {
-        return Err(invalid("GCM packet too short"));
+    if data.len() < header + 4 + AEAD_TAG {
+        return Err(invalid("AEAD packet too short"));
     }
-    let nbytes = cipher_key_bytes(opts);
-
-    let pid = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-
-    let mut nonce = [0u8; GCM_NONCE];
-    nonce[0..4].copy_from_slice(&data[1..5]);
-    nonce[4..].copy_from_slice(&keys.hmac_decrypt[..GCM_NONCE - 4]);
-    let ad = [data[1], data[2], data[3], data[4]];
-
-    // payload = [tag:16][ct..]; split into tag and ciphertext.
-    let (tag, ct) = data[5..].split_at_mut(GCM_TAG);
-    let mut tag_arr = [0u8; GCM_TAG];
-    tag_arr.copy_from_slice(tag);
-
-    let pt_len = match gcm_open_in_place(&keys.cipher_decrypt[..nbytes], &nonce, &ad, &tag_arr, ct)
-    {
-        Ok(n) => n,
-        Err(_) => return Ok(None), // auth failure — drop silently
+    let (prefix, body) = data.split_at_mut(header + 4);
+    let pid = u32::from_be_bytes(fixed(&prefix[header..])?);
+    let iv = nonce(pid, &keys.hmac_decrypt);
+    let ad = if opts.peer_id.is_some() {
+        &prefix[..]
+    } else {
+        &prefix[header..]
     };
-
-    // ct now holds the plaintext in its first pt_len bytes.
-    let plaintext = &data[21..21 + pt_len];
-    finish_plaintext(opts, pid, plaintext)
-}
-
-/// Seal `buf` in place, returning the 16-byte tag. Selects key size by length.
-fn gcm_seal_in_place(
-    key: &[u8],
-    nonce: &[u8; GCM_NONCE],
-    ad: &[u8],
-    buf: &mut [u8],
-) -> io::Result<[u8; GCM_TAG]> {
-    Ok(match key.len() {
-        16 => Aes128Gcm::new(Aes128::new(&fixed::<16>(key)?)).encrypt(nonce, ad, buf),
-        32 => Aes256Gcm::new(Aes256::new(&fixed::<32>(key)?)).encrypt(nonce, ad, buf),
-        _ => return Err(invalid("unsupported AES-GCM key size")),
-    })
+    let (tag, ct) = body.split_at_mut(AEAD_TAG);
+    let tag = fixed(tag)?;
+    let key = &keys.cipher_decrypt[..cipher_key_bytes(opts)];
+    let result = match opts.cipher_crypto {
+        CipherCryptoAlg::ChaCha20 => ChaCha20Poly1305::new(&fixed(key)?).decrypt(&iv, ad, ct, &tag),
+        _ if key.len() == 16 => {
+            Aes128Gcm::new(Aes128::new(&fixed(key)?)).decrypt(&iv, ad, ct, &tag)
+        }
+        _ => Aes256Gcm::new(Aes256::new(&fixed(key)?)).decrypt(&iv, ad, ct, &tag),
+    };
+    if result.is_err() {
+        return Ok(None);
+    }
+    finish_plaintext(opts, pid, ct)
 }
 
 /// Copy a key slice into a fixed-size array, or report a bad length.
@@ -197,30 +192,12 @@ fn fixed<const N: usize>(key: &[u8]) -> io::Result<[u8; N]> {
     key.try_into().map_err(|_| invalid("bad key length"))
 }
 
-/// Open `ct` in place against `tag`; on success `ct[..return]` is the plaintext.
-fn gcm_open_in_place(
-    key: &[u8],
-    nonce: &[u8; GCM_NONCE],
-    ad: &[u8],
-    tag: &[u8; GCM_TAG],
-    ct: &mut [u8],
-) -> io::Result<usize> {
-    let len = ct.len();
-    match key.len() {
-        16 => Aes128Gcm::new(Aes128::new(&fixed::<16>(key)?)).decrypt(nonce, ad, ct, tag),
-        32 => Aes256Gcm::new(Aes256::new(&fixed::<32>(key)?)).decrypt(nonce, ad, ct, tag),
-        _ => return Err(invalid("unsupported AES-GCM key size")),
-    }
-    .map_err(|_| invalid("gcm auth failure"))?;
-    Ok(len)
-}
-
 // --- CBC + HMAC -------------------------------------------------------------
 
 fn encrypt_cbc(
     opts: &Options,
     keys: &PeerKeys,
-    key_id: u8,
+    mut out: Vec<u8>,
     pid: u32,
     payload: &[u8],
     rng: impl FnOnce(&mut [u8]) -> io::Result<()>,
@@ -249,12 +226,9 @@ fn encrypt_cbc(
     body.extend_from_slice(&iv);
     body.extend_from_slice(&padded);
 
-    let id = Opcode::DATA_V1.to_byte(key_id);
     // check_supported guarantees an HMAC.
     let n = opts.auth.size();
     let mac = hmac_compute(opts.auth, &keys.hmac_encrypt[..n], &body);
-    let mut out = Vec::with_capacity(1 + n + body.len());
-    out.push(id);
     out.extend_from_slice(&mac[..n]);
     out.extend_from_slice(&body);
     Ok(out)
@@ -266,16 +240,16 @@ fn decrypt_cbc<'a>(
     data: &'a mut [u8],
 ) -> io::Result<Option<Decrypted<'a>>> {
     let nbytes = cipher_key_bytes(opts);
-    // [opcode:1][hmac:n][iv:16][ct..]; check_supported guarantees an HMAC.
+    // [hmac:n][iv:16][ct..]; check_supported guarantees an HMAC.
     let n = opts.auth.size();
-    if data.len() < 1 + n {
+    if data.len() < n {
         return Err(invalid("CBC packet too short for HMAC"));
     }
-    let mac = hmac_compute(opts.auth, &keys.hmac_decrypt[..n], &data[1 + n..]);
-    if !ct_eq(&data[1..1 + n], &mac[..n]) {
+    let mac = hmac_compute(opts.auth, &keys.hmac_decrypt[..n], &data[n..]);
+    if !ct_eq(&data[..n], &mac[..n]) {
         return Ok(None);
     }
-    let pos = 1 + n;
+    let pos = n;
 
     // [iv:16][ciphertext..].
     if data.len() < pos + 16 {
@@ -491,6 +465,32 @@ mod tests {
         let mut cbc = cbc_opts(256);
         cbc.auth = AuthHash::Unsupported;
         assert!(encrypt(&cbc, &sk, 0, 1, b"x", rng_zero).is_err());
+    }
+
+    #[test]
+    fn v2_authenticates_the_header_for_aead_and_checks_the_peer_id_for_all_ciphers() {
+        let (send, recv) = key_pair();
+        for mut opts in [
+            gcm_opts(256),
+            gcm_opts(128),
+            cbc_opts(256),
+            Options::parse("V4,cipher CHACHA20-POLY1305").unwrap(),
+        ] {
+            opts.peer_id = Some([0x12, 0x34, 0x56]);
+            let mut packet = encrypt(&opts, &send, 3, 123, b"hello", rng_zero).unwrap();
+            assert_eq!(&packet[..4], &[0x4b, 0x12, 0x34, 0x56]);
+            let mut wrong = packet.clone();
+            wrong[1] ^= 1;
+            assert!(decrypt(&opts, &recv, &mut wrong).is_err());
+            if opts.cipher_block != CipherBlockMethod::Cbc {
+                let mut bad_key_id = packet.clone();
+                bad_key_id[0] ^= 2;
+                assert!(decrypt(&opts, &recv, &mut bad_key_id).unwrap().is_none());
+            }
+            let result = decrypt(&opts, &recv, &mut packet).unwrap().unwrap();
+            assert_eq!(result.pid, 123);
+            assert_eq!(result.payload, b"hello");
+        }
     }
 
     #[test]

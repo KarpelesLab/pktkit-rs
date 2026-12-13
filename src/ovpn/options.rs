@@ -98,6 +98,8 @@ pub struct Options {
     pub key_size: u64,
     /// `key-method`.
     pub key_method: u64,
+    /// Negotiated separately via peer-info and PUSH_REPLY. Absent for V1.
+    pub(super) peer_id: Option<[u8; 3]>,
 }
 
 impl Default for Options {
@@ -116,6 +118,7 @@ impl Default for Options {
             auth: AuthHash::Sha256,
             key_size: 128,
             key_method: 2,
+            peer_id: None,
         }
     }
 }
@@ -183,12 +186,18 @@ impl Options {
             self.cipher_crypto = CipherCryptoAlg::None;
             return Ok(());
         }
+        if c == "CHACHA20-POLY1305" {
+            self.cipher_crypto = CipherCryptoAlg::ChaCha20;
+            self.cipher_size = 256;
+            self.cipher_block = CipherBlockMethod::Poly1305;
+            return Ok(());
+        }
         let parts: Vec<&str> = c.split('-').collect();
         if parts.len() != 3 {
             return Err("invalid cipher format, expected ALG-SIZE-MODE".into());
         }
         if parts[0] != "AES" {
-            return Err("only AES is supported".into());
+            return Err("unsupported cipher algorithm".into());
         }
         self.cipher_crypto = CipherCryptoAlg::Aes;
         self.cipher_size = match parts[1] {
@@ -217,6 +226,8 @@ impl fmt::Display for Options {
         }
         if self.cipher_crypto == CipherCryptoAlg::None {
             f.write_str(",cipher [null-cipher]")?;
+        } else if self.cipher_crypto == CipherCryptoAlg::ChaCha20 {
+            f.write_str(",cipher CHACHA20-POLY1305")?;
         } else {
             write!(
                 f,

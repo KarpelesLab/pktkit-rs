@@ -14,7 +14,7 @@
 //!    sends `[0:4][key_method:1][pre_master:48][random1:32][random2:32]` plus
 //!    the options, username, password, and peer-info strings. We reply
 //!    symmetrically, then derive the data-channel keys with the TLS-1.0 PRF.
-//! 4. **Data channel** — `P_DATA_V1` packets are decrypted to IP packets (tun)
+//! 4. **Data channel** — V1 or V2 packets are decrypted to IP packets (tun)
 //!    or Ethernet frames (tap) and delivered to the adapter; outgoing packets
 //!    are encrypted and emitted.
 //!
@@ -556,6 +556,17 @@ impl Peer {
         self.current().map_or(3, |s| s.layer)
     }
 
+    /// The negotiated P_DATA_V2 peer id for the active session. The server
+    /// still routes by endpoint and verifies the id on incoming packets.
+    pub fn peer_id(&self) -> Option<u32> {
+        self.active
+            .as_ref()?
+            .opts
+            .as_ref()?
+            .peer_id
+            .map(peer_id_number)
+    }
+
     /// Peer-info (`IV_*`) key/values the client advertised during the key
     /// exchange. Empty until the peer authenticates.
     pub fn peer_info(&self) -> &HashMap<String, String> {
@@ -735,9 +746,8 @@ impl Peer {
         let (opcode, key_id) = Opcode::from_byte(first);
         let (out, active) = match opcode {
             // Data only ever goes to the active session.
-            Opcode::DATA_V1 => (self.handle_data(key_id, data)?, true),
-            // Only a client (key method 2) hard reset may open a session;
-            // P_DATA_V2 needs a peer-id we never push; the rest are unknown.
+            Opcode::DATA_V1 | Opcode::DATA_V2 => (self.handle_data(key_id, data)?, true),
+            // Only a client (key method 2) hard reset may open a session.
             Opcode::CONTROL_HARD_RESET_CLIENT_V2
             | Opcode::CONTROL_SOFT_RESET_V1
             | Opcode::CONTROL_V1
@@ -1085,7 +1095,7 @@ impl Peer {
         if opts.cipher_block == super::GCM && dk.aead_exhausted() {
             return Err(invalid("data channel key reached its AES-GCM usage limit"));
         }
-        // The packet id is the GCM nonce prefix: wrapping it would reuse a
+        // The packet id is the AEAD nonce prefix: wrapping it would reuse a
         // nonce under the same key. OpenVPN (packet_id_send_update) refuses
         // to send once the id space is spent; only a new key resets it, and
         // one is negotiated well before (PACKET_ID_WRAP_TRIGGER).
@@ -1250,7 +1260,8 @@ fn aead_blocks(opts: &Options, len: usize) -> u64 {
     if opts.cipher_block != super::GCM {
         return 0;
     }
-    (len.saturating_sub(1 + 4 + 16) as u64).div_ceil(16)
+    let header = if opts.peer_id.is_some() { 4 } else { 1 };
+    (len.saturating_sub(header + 4 + 16) as u64).div_ceil(16)
 }
 
 impl KeyState {
@@ -1691,6 +1702,16 @@ impl Session {
                 "tap" => 2,
                 _ => 3,
             };
+            // IV_PROTO_DATA_V2 is bit 1. Keep the assigned id for the
+            // whole session, including all its soft resets.
+            if kx
+                .peer_info
+                .get("IV_PROTO")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|flags| flags & 2 != 0)
+            {
+                kx.opts.peer_id = Some(next_peer_id());
+            }
             self.peer_info = std::mem::take(&mut kx.peer_info);
             self.opts = Some(std::mem::take(&mut kx.opts));
             self.pushed_cipher = kx.ncp_cipher;
@@ -1760,6 +1781,9 @@ impl Session {
         }
         if let Some(c) = self.pushed_cipher {
             reply += &format!(",cipher {c}");
+        }
+        if let Some(id) = self.opts.as_ref().and_then(|o| o.peer_id) {
+            reply += &format!(",peer-id {}", peer_id_number(id));
         }
         reply += ",comp-lzo no";
         let subnet = self.layer == 3 && cfg.topology == Topology::Subnet;
@@ -1931,9 +1955,22 @@ fn try_parse_key_exchange(buf: &[u8]) -> io::Result<Option<(KeyExchange, usize)>
     Ok(Some((kx, used)))
 }
 
-/// Data ciphers the server negotiates, in its order of preference (OpenVPN's
-/// default `data-ciphers`, less CHACHA20-POLY1305, which is not implemented).
-const DATA_CIPHERS: [&str; 2] = ["AES-256-GCM", "AES-128-GCM"];
+/// The id is scoped to a peer's endpoint. Assign sequential ids for ease
+/// of tracing, wrapping before the reserved value 0xffffff.
+fn next_peer_id() -> [u8; 3] {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed) % 0xff_ffff;
+    let [_, a, b, c] = n.to_be_bytes();
+    [a, b, c]
+}
+
+fn peer_id_number([a, b, c]: [u8; 3]) -> u32 {
+    u32::from_be_bytes([0, a, b, c])
+}
+
+/// Data ciphers the server negotiates, in preference order.
+const DATA_CIPHERS: [&str; 3] = ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
 
 /// Pick the data cipher for a client that negotiates (ssl_ncp.c
 /// ncp_get_best_cipher): the first of ours in its IV_CIPHERS list, or, for a
@@ -2267,7 +2304,11 @@ mod tests {
             negotiate_cipher(&pi(&[("IV_CIPHERS", "aes-128-gcm:AES-256-GCM")])).unwrap(),
             Some("AES-256-GCM")
         );
-        assert!(negotiate_cipher(&pi(&[("IV_CIPHERS", "CHACHA20-POLY1305")])).is_err());
+        assert_eq!(
+            negotiate_cipher(&pi(&[("IV_CIPHERS", "CHACHA20-POLY1305")])).unwrap(),
+            Some("CHACHA20-POLY1305")
+        );
+        assert!(negotiate_cipher(&pi(&[("IV_CIPHERS", "BF-CBC")])).is_err());
     }
 
     /// Long before the packet ids run out, the server renegotiates

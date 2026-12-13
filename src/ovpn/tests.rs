@@ -1483,6 +1483,43 @@ fn cipher_is_negotiated_from_iv_ciphers() {
     }
 }
 
+#[test]
+fn v2_peer_id_and_chacha20_are_negotiated_over_tls() {
+    let mut server = Peer::new(server_config(), *b"SERVERID", auth_hook()).unwrap();
+    let mut client = TestClient::new(*b"CLIENTID");
+    client.kx.peer_info = Some("IV_PROTO=10\nIV_CIPHERS=CHACHA20-POLY1305\n".into());
+    let keys = connect(&mut server, &mut client);
+    let id = server.peer_id().unwrap();
+    assert!(id < 0xff_ffff);
+    for d in client.send_control(b"PUSH_REQUEST\0") {
+        for reply in server.handle_packet(&d).unwrap().send {
+            client.handle(&reply);
+        }
+    }
+    let text = String::from_utf8_lossy(client.control_text());
+    assert!(text.contains(&format!(",peer-id {id},")));
+    assert!(text.contains(",cipher CHACHA20-POLY1305,"));
+
+    let mut opts = Options::parse("V4,cipher CHACHA20-POLY1305,comp-lzo").unwrap();
+    let v1 = data::encrypt(&opts, &keys, 0, 1, b"legacy", |_| Ok(())).unwrap();
+    assert!(server.handle_packet(&v1).is_err());
+    opts.peer_id = Some(id.to_be_bytes()[1..].try_into().unwrap());
+    let pkt = data::encrypt(&opts, &keys, 0, 1, b"request", |_| Ok(())).unwrap();
+    assert_eq!(
+        server.handle_packet(&pkt).unwrap().deliver.unwrap(),
+        b"request"
+    );
+    assert!(server.handle_packet(&pkt).is_err(), "replay");
+    let mut reply = server.send_data(b"reply").unwrap();
+    assert_eq!(
+        data::decrypt(&opts, &keys, &mut reply)
+            .unwrap()
+            .unwrap()
+            .payload,
+        b"reply"
+    );
+}
+
 /// Key id of a data packet.
 fn key_id_of(pkt: &[u8]) -> u8 {
     Opcode::from_byte(pkt[0]).1

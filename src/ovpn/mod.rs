@@ -2,7 +2,7 @@
 //!
 //! The control channel runs a purecrypto TLS server connection *inside*
 //! OpenVPN's own reliable transport (no TCP socket under the TLS); the data
-//! channel uses purecrypto's AES-GCM / AES-CBC + HMAC.
+//! channel uses purecrypto's AEAD and AES-CBC + HMAC ciphers.
 //!
 //! What works:
 //! - The options string (`V4,dev-type tun,…`), parsed and rendered.
@@ -11,7 +11,9 @@
 //! - Key-method 2 key exchange and TLS-1.0 PRF key derivation.
 //! - Renegotiation (soft reset) from either side, with the previous key's
 //!   data channel kept for the transition window.
-//! - Data channel: AES-256/128-GCM (AEAD) and AES-CBC + HMAC.
+//! - P_DATA_V1 and P_DATA_V2 with negotiated peer ids. The server verifies
+//!   the peer id within the current endpoint. Endpoint migration is unsupported.
+//! - Data ciphers include AES-256/128-GCM, ChaCha20-Poly1305 and AES-CBC + HMAC.
 //! - Replay window, PKCS#7 padding, control-packet framing.
 //! - [`PeerConfig`] pushes net30 or subnet addressing, routes, and DNS.
 //! - On native targets, a UDP and TCP `Server` and a per-peer `Adapter`
@@ -26,7 +28,6 @@
 //! - tls-crypt / tls-auth HMAC wrapping of control packets. Without it
 //!   anyone can send a hard reset from a client's address; see
 //!   [`Peer`] for how such resets are kept from disturbing a session.
-//! - P_DATA_V2 / peer-id, and the CHACHA20-POLY1305 data cipher.
 
 #[cfg(not(target_family = "wasm"))]
 mod adapter;
