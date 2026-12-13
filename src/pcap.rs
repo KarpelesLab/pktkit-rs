@@ -5,6 +5,12 @@
 //! wrap any device and mirror everything crossing it into a pcap file that
 //! Wireshark or `tcpdump -r` opens directly.
 //!
+//! Outgoing traffic is captured before transmission, including failed
+//! attempts. The tap counts successful transmissions in `tx_packets` and
+//! failed ones in `tx_dropped`. Capture write and flush failures increment
+//! `errors`. Closing the tap closes its device and flushes the capture,
+//! returning the first error if either operation fails.
+//!
 //! ```no_run
 //! # use std::sync::Arc;
 //! # use pktkit::{L2Device, MacAddr, PipeL2};
@@ -181,12 +187,23 @@ impl Shared {
         }
     }
 
+    fn transmit(&self, data: &[u8], send: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.mirror(data);
+        let result = send();
+        if result.is_ok() {
+            self.stats.record_tx(data.len());
+        } else {
+            self.stats.record_tx_drop();
+        }
+        result
+    }
+
     fn flush(&self) -> Result<()> {
         let mut w = match self.sink.lock() {
             Ok(w) => w,
             Err(p) => p.into_inner(),
         };
-        w.flush()
+        w.flush().inspect_err(|_| self.stats.record_error())
     }
 }
 
@@ -249,9 +266,8 @@ impl L2Device for TapL2 {
     }
 
     fn send(&self, frame: &Frame) -> Result<()> {
-        self.shared.stats.record_tx(frame.len());
-        self.shared.mirror(frame.as_bytes());
-        self.inner.send(frame)
+        self.shared
+            .transmit(frame.as_bytes(), || self.inner.send(frame))
     }
 
     fn hw_addr(&self) -> MacAddr {
@@ -259,8 +275,7 @@ impl L2Device for TapL2 {
     }
 
     fn close(&self) -> Result<()> {
-        let _ = self.flush();
-        self.inner.close()
+        self.inner.close().and(self.flush())
     }
 
     fn stats(&self) -> Option<&DeviceStats> {
@@ -328,9 +343,8 @@ impl L3Device for TapL3 {
     }
 
     fn send(&self, packet: &Packet) -> Result<()> {
-        self.shared.stats.record_tx(packet.len());
-        self.shared.mirror(packet.as_bytes());
-        self.inner.send(packet)
+        self.shared
+            .transmit(packet.as_bytes(), || self.inner.send(packet))
     }
 
     fn addr(&self) -> IpPrefix {
@@ -350,8 +364,7 @@ impl L3Device for TapL3 {
     }
 
     fn close(&self) -> Result<()> {
-        let _ = self.flush();
-        self.inner.close()
+        self.inner.close().and(self.flush())
     }
 
     fn stats(&self) -> Option<&DeviceStats> {
@@ -560,6 +573,7 @@ mod tests {
     struct Wire {
         sent: Mutex<Vec<Vec<u8>>>,
         handler: Mutex<Option<L2Handler>>,
+        closed: Mutex<bool>,
     }
 
     impl Wire {
@@ -583,7 +597,48 @@ mod tests {
             MacAddr::zero()
         }
         fn close(&self) -> Result<()> {
+            *self.closed.lock().unwrap() = true;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_egress_counts_as_a_drop_at_both_layers() {
+        let l2 = Arc::new(crate::PipeL2::new(MacAddr::zero()));
+        let l3 = Arc::new(crate::PipeL3::new(IpPrefix::default()));
+        l2.set_handler(Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())));
+        l3.set_handler(Arc::new(|_| Err(std::io::ErrorKind::NotConnected.into())));
+        let tap2 = TapL2::new(l2, SharedBuf::default()).unwrap();
+        let tap3 = TapL3::new(l3, SharedBuf::default()).unwrap();
+        assert!(tap2.send(Frame::from_slice(&[0; 14])).is_err());
+        assert!(tap3.send(Packet::from_slice(&[0; 20])).is_err());
+        for stats in [tap2.stats(), tap3.stats()] {
+            let s = stats.unwrap().snapshot();
+            assert_eq!((s.tx_packets, s.tx_bytes, s.tx_dropped), (0, 0, 1));
+        }
+    }
+
+    #[test]
+    fn flush_failures_surface_on_close_at_both_layers() {
+        struct FailsOnFlush;
+        impl Write for FailsOnFlush {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        let wire = Arc::new(Wire::default());
+        let ip = Arc::new(crate::PipeL3::new(IpPrefix::default()));
+        let tap2 = TapL2::new(wire.clone(), FailsOnFlush).unwrap();
+        let tap3 = TapL3::new(ip, FailsOnFlush).unwrap();
+        for result in [tap2.close(), tap3.close()] {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        }
+        assert!(*wire.closed.lock().unwrap());
+        for stats in [tap2.stats(), tap3.stats()] {
+            assert_eq!(stats.unwrap().snapshot().errors, 1);
         }
     }
 
