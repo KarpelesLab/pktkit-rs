@@ -11,6 +11,11 @@
 //! - Optionally runs a DHCP client to obtain the L3 device's address.
 //! - When DHCP is bound, the IPv4 gateway is taken from the lease (and
 //!   cleared when the lease names no router, or is lost).
+//!
+//! ARP and NDP use all [local addresses](L3Device::for_each_addr),
+//! including both families on a dual-stack device. Additional routes through
+//! a device do not make the adapter answer for their destinations. DHCP
+//! updates the primary address, so use IPv4 as the primary when enabling it.
 
 use crate::arp::{self, Pending as ArpPending, PendingEvent, Resolved, Table as ArpTable};
 use crate::icmp::{self, IcmpError, RateLimiter};
@@ -18,12 +23,9 @@ use crate::l4::{icmpv4, icmpv6};
 use crate::ndp::{self, Table as NdpTable};
 use crate::time::Instant;
 use crate::{
-    EtherType, Frame, L2Device, L2Handler, L3Device, L3Handler, MacAddr, Packet, Protocol, Result,
-    build_frame,
+    EtherType, Frame, IpPrefix, L2Device, L2Handler, L3Device, L3Handler, MacAddr, Packet,
+    Protocol, Result, build_frame,
 };
-// Only the DHCP client callback names this type.
-#[cfg(feature = "dhcp")]
-use crate::IpPrefix;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -274,7 +276,7 @@ impl L2Adapter {
 
     /// Run whatever timer has come due: solicit again for an address still
     /// unresolved, report the packets for one that failed, and drive the
-    /// DHCP client ([`dhcp::Client::tick`](crate::dhcp::Client::tick)).
+    /// DHCP client (`dhcp::Client::tick`) when enabled.
     /// Only needed on targets without threads (`wasm32`), where nothing
     /// runs in the background: call it about once a second. Without it an
     /// address is solicited only once, when traffic for it is queued.
@@ -343,21 +345,13 @@ impl L2Adapter {
         if is_dhcp_to_server(pkt) {
             return None;
         }
-        let (from, err) = match (pkt.version(), self.l3.addr().addr()) {
-            (4, IpAddr::V4(a)) if !a.is_unspecified() => {
-                (IpAddr::V4(a), IcmpError::DestUnreachable(v4))
-            }
-            // Without an address of ours to send from, there is nobody for
-            // the error to come from.
-            (4, _) => return None,
-            (6, addr) => {
-                let from = match addr {
-                    IpAddr::V6(a) if !a.is_unspecified() => a,
-                    _ => ndp::link_local_from_mac(self.mac),
-                };
-                (IpAddr::V6(from), IcmpError::DestUnreachable(v6))
-            }
-            _ => return None,
+        let src = pkt.src_addr()?;
+        let address = self.local_prefix(src).map(IpPrefix::addr);
+        let (from, err) = if src.is_ipv4() {
+            (address?, IcmpError::DestUnreachable(v4))
+        } else {
+            let from = address.unwrap_or_else(|| ndp::link_local_from_mac(self.mac).into());
+            (from, IcmpError::DestUnreachable(v6))
         };
         // icmp::error refuses what must not be answered (errors, multicast,
         // later fragments) before a token is spent on it.
@@ -491,14 +485,13 @@ impl L2Adapter {
                     )
                 } else {
                     let dst = pkt.ipv4_dst_addr().unwrap();
-                    let prefix = self.l3.addr();
                     // 169.254/16 is on-link whatever our prefix, and a router
                     // must not forward it: RFC 3927 §2.6.2 has the host ARP
                     // for the destination directly.
-                    let target = if prefix.is_valid()
-                        && prefix.is_v4()
-                        && !prefix.contains(IpAddr::V4(dst))
-                        && !dst.is_link_local()
+                    let target = if !dst.is_link_local()
+                        && self
+                            .local_prefix(dst.into())
+                            .is_some_and(|p| !p.contains(dst.into()))
                     {
                         self.gateway_v4.lock().unwrap().unwrap_or(dst)
                     } else {
@@ -575,18 +568,39 @@ impl L2Adapter {
         }
     }
 
+    /// Prefer the exact address, then the closest subnet, then the first
+    /// address of the right family (for example, to contact a gateway).
+    fn local_prefix(&self, target: IpAddr) -> Option<IpPrefix> {
+        let mut best = None;
+        let mut score = None;
+        self.l3.for_each_addr(&mut |p| {
+            if p.is_v4() != target.is_ipv4() || p.addr().is_unspecified() {
+                return;
+            }
+            let rank = (p.addr() == target, p.contains(target).then_some(p.bits()));
+            if Some(rank) > score {
+                best = Some(p);
+                score = Some(rank);
+            }
+        });
+        best
+    }
+
     /// The directed broadcast of our own IPv4 subnet, e.g. 10.0.0.255 in
     /// 10.0.0.0/24: nobody answers ARP for it, it goes to every station.
     fn is_subnet_broadcast(&self, dst: Ipv4Addr) -> bool {
-        let prefix = self.l3.addr();
-        match prefix.addr() {
+        let mut broadcast = false;
+        self.l3.for_each_addr(&mut |prefix| {
             // A /31 or /32 has no broadcast address (RFC 3021).
-            IpAddr::V4(a) if prefix.is_valid() && prefix.bits() < 31 => {
+            if let IpAddr::V4(a) = prefix.addr()
+                && !a.is_unspecified()
+                && prefix.bits() < 31
+            {
                 let host = u32::MAX >> prefix.bits();
-                u32::from(dst) == u32::from(a) | host
+                broadcast |= u32::from(dst) == u32::from(a) | host;
             }
-            _ => false,
-        }
+        });
+        broadcast
     }
 
     fn handle_arp(&self, f: &Frame) {
@@ -606,22 +620,18 @@ impl L2Adapter {
         {
             *conflict = true;
         }
-        let our_addr = match self.l3.addr().addr() {
-            IpAddr::V4(a) if !a.is_unspecified() => Some(a),
-            _ => None,
-        };
         // Someone else sending from our address (RFC 5227 §2.4) is a
         // conflict to report, not a neighbour: caching it would point our
         // own address at another station, and answering a gratuitous ARP
         // would only argue with it. Our own ARP looped back by a hub is
         // neither.
-        if our_addr.is_some() && our_addr == Some(sender_ip) {
+        if self.owns_address(sender_ip.into()) {
             if sender_mac != self.mac {
                 self.conflicts.fetch_add(1, Ordering::Relaxed);
             }
             return;
         }
-        let for_us = our_addr == Some(target_ip);
+        let for_us = self.owns_address(target_ip.into());
 
         // RFC 826's merge rule: refresh a station already known from any
         // ARP it sends, but add a new one only when it is talking to us (or
@@ -665,12 +675,9 @@ impl L2Adapter {
             }
         }
 
-        if let Some(our_addr) = our_addr
-            && op == arp::OP_REQUEST
-            && for_us
-        {
+        if op == arp::OP_REQUEST && for_us {
             let payload =
-                arp::build_packet(arp::OP_REPLY, self.mac, our_addr, sender_mac, sender_ip);
+                arp::build_packet(arp::OP_REPLY, self.mac, target_ip, sender_mac, sender_ip);
             let frame = build_frame(sender_mac, self.mac, EtherType::ARP, &payload);
             self.send_l2(Frame::from_slice(&frame));
         }
@@ -679,14 +686,18 @@ impl L2Adapter {
     /// Whether `ip` is an address we would ARP for directly: on our subnet,
     /// or IPv4 link-local (RFC 3927 §2.6.2).
     fn on_link_v4(&self, ip: Ipv4Addr) -> bool {
-        let prefix = self.l3.addr();
-        ip.is_link_local() || (prefix.is_valid() && prefix.contains(IpAddr::V4(ip)))
+        ip.is_link_local()
+            || self
+                .local_prefix(ip.into())
+                .is_some_and(|p| p.contains(ip.into()))
     }
 
     /// The IPv6 counterpart of [`on_link_v4`](Self::on_link_v4).
     fn on_link_v6(&self, ip: Ipv6Addr) -> bool {
-        let prefix = self.l3.addr();
-        ip.is_unicast_link_local() || (prefix.is_valid() && prefix.contains(IpAddr::V6(ip)))
+        ip.is_unicast_link_local()
+            || self
+                .local_prefix(ip.into())
+                .is_some_and(|p| p.contains(ip.into()))
     }
 
     fn send_arp_request(&self, target: Ipv4Addr) {
@@ -697,8 +708,8 @@ impl L2Adapter {
     /// unicast to the MAC we have for it to check it is still there (RFC
     /// 1122 §2.3.2.1).
     fn send_arp_request_to(&self, target: Ipv4Addr, dst: MacAddr) {
-        let our_addr = match self.l3.addr().addr() {
-            IpAddr::V4(a) => a,
+        let our_addr = match self.local_prefix(target.into()).map(IpPrefix::addr) {
+            Some(IpAddr::V4(a)) => a,
             _ => Ipv4Addr::UNSPECIFIED,
         };
         let payload =
@@ -811,9 +822,13 @@ impl L2Adapter {
         true
     }
 
-    /// One of our IPv6 addresses: the configured one or the link-local.
+    fn owns_address(&self, ip: IpAddr) -> bool {
+        self.local_prefix(ip).is_some_and(|p| p.addr() == ip)
+    }
+
+    /// One of our IPv6 addresses or the link-local.
     fn is_our_v6(&self, ip: Ipv6Addr) -> bool {
-        ip == ndp::link_local_from_mac(self.mac) || self.l3.addr().addr() == IpAddr::V6(ip)
+        ip == ndp::link_local_from_mac(self.mac) || self.owns_address(ip.into())
     }
 
     /// Count a message claiming one of our addresses, unless it is our own,
@@ -1089,8 +1104,6 @@ impl crate::dhcp::ClientTransport for AdapterDhcpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "dhcp"))]
-    use crate::IpPrefix;
     use crate::PipeL3;
     use std::time::Duration;
 
@@ -1220,6 +1233,7 @@ mod tests {
     #[derive(Default)]
     struct Host {
         addr: Mutex<Option<IpPrefix>>,
+        secondary: Mutex<Option<IpPrefix>>,
         handler: Mutex<Option<L3Handler>>,
         got: Mutex<Vec<Vec<u8>>>,
     }
@@ -1240,6 +1254,12 @@ mod tests {
         }
         fn addr(&self) -> IpPrefix {
             self.addr.lock().unwrap().unwrap()
+        }
+        fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+            f(self.addr());
+            if let Some(other) = *self.secondary.lock().unwrap() {
+                f(other);
+            }
         }
         fn set_addr(&self, p: IpPrefix) -> Result<()> {
             *self.addr.lock().unwrap() = Some(p);
@@ -1487,6 +1507,45 @@ mod tests {
 
     fn our_ip() -> Ipv6Addr {
         "2001:db8::5".parse().unwrap()
+    }
+
+    #[test]
+    fn dual_stack_resolves_and_answers_for_both_families() {
+        for (primary, secondary) in [
+            ("10.0.0.5/24", "2001:db8::5/64"),
+            ("2001:db8::5/64", "10.0.0.5/24"),
+        ] {
+            let (host, adapter, out) = host_rig(primary);
+            *host.secondary.lock().unwrap() = Some(secondary.parse().unwrap());
+            adapter.set_gw_v4(Some(Ipv4Addr::new(10, 0, 0, 1)));
+            let local = [10, 0, 0, 5];
+            host.out(&v4_packet(local, [203, 0, 113, 1]));
+            let frames = take(&out);
+            let (_, _, src, _, target) =
+                arp::parse(Frame::from_slice(&frames[0]).payload()).unwrap();
+            assert_eq!(src, Ipv4Addr::from(local));
+            assert_eq!(target, Ipv4Addr::new(10, 0, 0, 1));
+            host.out(&v4_packet(local, [10, 0, 0, 255]));
+            assert_eq!(
+                Frame::from_slice(&take(&out)[0]).ether_type(),
+                EtherType::IPV4
+            );
+            arp_in(&adapter, arp::OP_REQUEST, PEER_MAC, [10, 0, 0, 6], local);
+            let frames = take(&out);
+            let (op, _, src, _, _) = arp::parse(Frame::from_slice(&frames[0]).payload()).unwrap();
+            assert_eq!((op, src), (arp::OP_REPLY, Ipv4Addr::from(local)));
+            host.out(&v6_packet(our_ip(), peer_ip()));
+            assert_eq!(solicited(&take(&out)), [IpAddr::V6(peer_ip())]);
+            let mut ns = ndp::build_ns(PEER_MAC, our_ip());
+            let f = ns_for_us(&adapter, &mut ns);
+            adapter.send(Frame::from_slice(&f)).unwrap();
+            let replies = take(&out);
+            assert!(replies.iter().any(|reply| {
+                let packet = Packet::from_slice(Frame::from_slice(reply).payload());
+                packet.ipv6_src_addr() == Some(our_ip())
+                    && packet.ipv6_payload().first() == Some(&ndp::NA_TYPE)
+            }));
+        }
     }
 
     #[test]
