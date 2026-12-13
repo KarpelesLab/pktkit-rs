@@ -41,7 +41,7 @@ pub struct MultiPacketResult {
 /// no two with the same key.
 #[derive(Debug)]
 pub struct MultiHandler {
-    handlers: RwLock<Vec<Arc<Handler>>>,
+    handlers: RwLock<Arc<Vec<Arc<Handler>>>>,
     /// Handed to members, which look each other up through it when drawing
     /// an index.
     me: Weak<MultiHandler>,
@@ -75,7 +75,7 @@ impl MultiHandler {
                 h.set_group(me.clone());
             }
             MultiHandler {
-                handlers: RwLock::new(handlers),
+                handlers: RwLock::new(Arc::new(handlers)),
                 me: me.clone(),
                 removal_hooks: Mutex::default(),
                 timer_hooks: Mutex::default(),
@@ -89,6 +89,12 @@ impl MultiHandler {
     /// `Adapter::accept_unknown_peer`),
     /// and a second read lock taken while a writer waits deadlocks.
     pub fn handlers(&self) -> Vec<Arc<Handler>> {
+        self.members().as_ref().clone()
+    }
+
+    /// Packet delivery and timer polls share a single snapshot. Membership
+    /// changes only copy the list when a reader is still using it.
+    pub(crate) fn members(&self) -> Arc<Vec<Arc<Handler>>> {
         self.handlers.read().expect("multihandler lock").clone()
     }
 
@@ -124,14 +130,25 @@ impl MultiHandler {
                 h.watch_removals(&hook);
             }
         }
-        {
+        let watchers: Vec<_> = {
             let mut hooks = self.timer_hooks.lock().expect("hooks lock");
             hooks.retain(|w| w.strong_count() > 0);
-            for hook in hooks.iter().filter_map(Weak::upgrade) {
-                h.watch_timers(&hook);
+            hooks.iter().filter_map(Weak::upgrade).collect()
+        };
+        for hook in &watchers {
+            h.watch_timers(hook);
+        }
+        // A timer armed before the handler joined never rang the server's
+        // alarm. Publish the member before notifying listeners, which may
+        // ask for the next deadline from inside the hook.
+        let due = h.timers_deadline();
+        Arc::make_mut(&mut g).push(h);
+        drop(g);
+        if let Some(due) = due {
+            for hook in watchers {
+                hook(due);
             }
         }
-        g.push(h);
         Ok(())
     }
 
@@ -168,7 +185,7 @@ impl MultiHandler {
     pub fn remove_handler(&self, pubkey: &NoisePublicKey) -> Option<Arc<Handler>> {
         let mut g = self.handlers.write().expect("multihandler lock");
         let idx = g.iter().position(|h| h.public_key() == *pubkey)?;
-        let h = g.remove(idx);
+        let h = Arc::make_mut(&mut g).remove(idx);
         h.leave_group(&self.me);
         Some(h)
     }
@@ -200,15 +217,15 @@ impl MultiHandler {
     }
 
     fn route_handshake(&self, data: &[u8], remote_addr: &SocketAddr) -> Result<MultiPacketResult> {
-        let found = self
-            .handlers()
-            .into_iter()
+        let members = self.members();
+        let found = members
+            .iter()
             .find(|h| check_mac1(h.public_key().as_bytes(), data));
         if let Some(h) = found {
             let res = h.process_packet(data, remote_addr)?;
             return Ok(MultiPacketResult {
                 result: res,
-                handler: h,
+                handler: h.clone(),
             });
         }
         Err(io::Error::new(
@@ -225,15 +242,13 @@ impl MultiHandler {
             ));
         }
         let receiver_idx = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-        let found = self
-            .handlers()
-            .into_iter()
-            .find(|h| h.has_keypair_index(receiver_idx));
+        let members = self.members();
+        let found = members.iter().find(|h| h.has_keypair_index(receiver_idx));
         if let Some(h) = found {
             let res = h.process_packet(data, remote_addr)?;
             return Ok(MultiPacketResult {
                 result: res,
-                handler: h,
+                handler: h.clone(),
             });
         }
         Err(io::Error::new(
@@ -266,15 +281,13 @@ impl MultiHandler {
             u32::from_le_bytes([data[4], data[5], data[6], data[7]])
         };
 
-        let found = self
-            .handlers()
-            .into_iter()
-            .find(|h| h.has_handshake_index(receiver_idx));
+        let members = self.members();
+        let found = members.iter().find(|h| h.has_handshake_index(receiver_idx));
         if let Some(h) = found {
             let res = h.process_packet(data, remote_addr)?;
             return Ok(MultiPacketResult {
                 result: res,
-                handler: h,
+                handler: h.clone(),
             });
         }
         Err(io::Error::new(
@@ -286,8 +299,8 @@ impl MultiHandler {
     /// Run [`Handler::poll_timers`] on every member, pairing each action
     /// with the identity it belongs to.
     pub fn poll_timers(&self) -> Vec<(Arc<Handler>, crate::wg::TimerAction)> {
-        self.handlers()
-            .into_iter()
+        self.members()
+            .iter()
             .flat_map(|h| h.poll_timers().into_iter().map(move |a| (h.clone(), a)))
             .collect()
     }
@@ -296,7 +309,7 @@ impl MultiHandler {
     /// [`poll_timers`](Self::poll_timers) or
     /// [`maintenance`](Self::maintenance) next has something to do.
     pub fn next_timer_deadline(&self) -> Option<crate::time::Instant> {
-        self.handlers()
+        self.members()
             .iter()
             .map(|h| h.next_timer_deadline())
             .fold(None, crate::wg::timers::earliest)
@@ -305,7 +318,7 @@ impl MultiHandler {
     /// When [`poll_timers`](Self::poll_timers) alone next acts.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn timers_deadline(&self) -> Option<crate::time::Instant> {
-        self.handlers()
+        self.members()
             .iter()
             .map(|h| h.timers_deadline())
             .fold(None, crate::wg::timers::earliest)
@@ -313,7 +326,7 @@ impl MultiHandler {
 
     /// Run [`Handler::maintenance`] on every member.
     pub fn maintenance(&self) {
-        for h in self.handlers() {
+        for h in self.members().iter() {
             h.maintenance();
         }
     }
@@ -321,7 +334,7 @@ impl MultiHandler {
     /// Close every member; returns the first error encountered.
     pub fn close(&self) -> Result<()> {
         let mut first: Option<io::Error> = None;
-        for h in self.handlers() {
+        for h in self.members().iter() {
             if let Err(e) = h.close()
                 && first.is_none()
             {
@@ -345,6 +358,33 @@ mod tests {
         let h = Handler::new(Config::default()).unwrap();
         let err = MultiHandler::new(vec![h.clone(), h.clone()]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn adding_a_member_with_a_timer_wakes_a_sleeping_driver() {
+        let a = Handler::new(Config::default()).unwrap();
+        let b = Handler::new(Config::default()).unwrap();
+        let mh = MultiHandler::new(vec![a.clone()]).unwrap();
+        let previous = mh.members();
+        let driver = mh.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hook: Arc<TimersChangedFn> = Arc::new(move |due| {
+            // Querying the group from the hook must see the new member.
+            tx.send((due, driver.timers_deadline())).unwrap();
+        });
+        mh.watch_timers(&hook);
+        b.add_peer(a.public_key());
+        b.set_persistent_keepalive(&a.public_key(), Some(std::time::Duration::from_secs(25)));
+        let due = b.timers_deadline().unwrap();
+        assert!(rx.try_recv().is_err());
+        mh.add_handler(b.clone()).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), (due, Some(due)));
+        assert_eq!(previous.len(), 1);
+        let both = mh.members();
+        assert_eq!(both.len(), 2);
+        mh.remove_handler(&b.public_key()).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(mh.next_timer_deadline(), None);
     }
 
     #[test]

@@ -499,24 +499,24 @@ impl Server {
     /// its keypair reached REJECT_AFTER_TIME.
     fn run_timers(&self) {
         self.prune_staged();
-        let actions: Vec<(Arc<Handler>, TimerAction)> =
-            if let Some(mh) = self.multi_handler.as_ref() {
-                mh.poll_timers()
-            } else if let Some(h) = self.handler.as_ref() {
-                h.poll_timers()
-                    .into_iter()
-                    .map(|a| (h.clone(), a))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        if let Some(mh) = self.multi_handler.as_ref() {
+            for handler in mh.members().iter() {
+                self.dispatch_timers(handler);
+            }
+        } else if let Some(handler) = self.handler.as_ref() {
+            self.dispatch_timers(handler);
+        }
+    }
+
+    fn dispatch_timers(&self, handler: &Handler) {
+        let actions = handler.poll_timers();
         if actions.is_empty() {
             return;
         }
         let Ok(conn) = self.socket() else {
             return;
         };
-        for (_, action) in actions {
+        for action in actions {
             match action {
                 TimerAction::SendHandshake { peer, packet }
                 | TimerAction::SendKeepalive { peer, packet } => {
@@ -545,7 +545,7 @@ impl Server {
 
     fn authorized_anywhere(&self, peer: &NoisePublicKey) -> bool {
         match self.multi_handler.as_ref() {
-            Some(mh) => mh.handlers().iter().any(|h| h.is_authorized_peer(peer)),
+            Some(mh) => mh.members().iter().any(|h| h.is_authorized_peer(peer)),
             None => self
                 .handler
                 .as_ref()
@@ -585,7 +585,7 @@ impl Server {
     /// Whether any handler has `peer` in its table, expired or not.
     fn known_anywhere(&self, peer: &NoisePublicKey) -> bool {
         match self.multi_handler.as_ref() {
-            Some(mh) => mh.handlers().iter().any(|h| h.has_peer(peer)),
+            Some(mh) => mh.members().iter().any(|h| h.has_peer(peer)),
             None => self.handler.as_ref().is_some_and(|h| h.has_peer(peer)),
         }
     }
@@ -662,7 +662,7 @@ impl Server {
                 .expect("handler lock")
                 .get(peer_key)
                 .cloned()
-                .or_else(|| mh.handlers().first().cloned())
+                .or_else(|| mh.members().first().cloned())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no handler for peer"))?
         } else {
             self.handler.as_ref().unwrap().clone()

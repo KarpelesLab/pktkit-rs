@@ -341,7 +341,7 @@ impl Adapter {
             // multiplexer. Handlers added later via MultiHandler::add_handler
             // should be configured by the caller before they are added.
             if let Some(cb) = cfg.on_unknown_peer.clone() {
-                for h in mh.handlers() {
+                for h in mh.members().iter() {
                     h.set_on_unknown_peer(cb.clone());
                 }
             }
@@ -430,7 +430,7 @@ impl Adapter {
     /// dropped by the handler itself.
     pub fn add_peer(&self, key: NoisePublicKey) {
         if let Some(mh) = self.multi_handler.as_ref() {
-            for h in mh.handlers() {
+            for h in mh.members().iter() {
                 h.add_peer(key);
             }
         } else if let Some(h) = self.handler.as_ref() {
@@ -473,9 +473,10 @@ impl Adapter {
     ) -> Result<()> {
         let h = if let Some(mh) = self.multi_handler.as_ref() {
             let h = mh
-                .handlers()
-                .into_iter()
+                .members()
+                .iter()
                 .find(|h| crate::wg::handshake::check_mac1(h.public_key().as_bytes(), packet))
+                .cloned()
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no handler matched MAC1")
                 })?;
@@ -542,7 +543,7 @@ impl Adapter {
     /// [allowed IPs](Self::set_allowed_ips).
     pub fn remove_peer(&self, key: &NoisePublicKey) {
         if let Some(mh) = self.multi_handler.as_ref() {
-            for h in mh.handlers() {
+            for h in mh.members().iter() {
                 h.remove_peer(key);
             }
         } else if let Some(h) = self.handler.as_ref() {
@@ -658,7 +659,7 @@ impl Adapter {
 
     fn is_authorized(&self, key: &NoisePublicKey) -> bool {
         if let Some(mh) = self.multi_handler.as_ref() {
-            mh.handlers().iter().any(|h| h.is_authorized_peer(key))
+            mh.members().iter().any(|h| h.is_authorized_peer(key))
         } else {
             self.handler
                 .as_ref()
@@ -713,7 +714,7 @@ impl Adapter {
     /// Whether any handler has `key` in its table, expired or not.
     fn known_anywhere(&self, key: &NoisePublicKey) -> bool {
         if let Some(mh) = self.multi_handler.as_ref() {
-            mh.handlers().iter().any(|h| h.has_peer(key))
+            mh.members().iter().any(|h| h.has_peer(key))
         } else {
             self.handler.as_ref().is_some_and(|h| h.has_peer(key))
         }

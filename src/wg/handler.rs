@@ -1352,7 +1352,7 @@ impl Handler {
 
     fn allocate_index_with(&self, mut draw: impl FnMut() -> Result<u32>) -> Result<u32> {
         let group = self.group.read().expect("group lock").upgrade();
-        let members = group.map(|mh| mh.handlers()).unwrap_or_default();
+        let members = group.map(|mh| mh.members());
         // Each table is looked at under its own lock, one at a time: two
         // members allocating at once would otherwise each hold their own
         // while waiting for the other's. The tables are bounded far below
@@ -1362,9 +1362,11 @@ impl Handler {
             let idx = draw()?;
             if idx != 0
                 && !in_use(self, idx)
-                && !members
-                    .iter()
-                    .any(|m| !std::ptr::eq(&**m, self) && in_use(m, idx))
+                && members.as_ref().is_none_or(|list| {
+                    !list
+                        .iter()
+                        .any(|m| !std::ptr::eq(&**m, self) && in_use(m, idx))
+                })
             {
                 return Ok(idx);
             }
