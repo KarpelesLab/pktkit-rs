@@ -81,7 +81,7 @@ setters! {
 /// which outlive the client, wakes with an error.
 pub struct Client {
     cfg: Mutex<ClientConfig>,
-    handler: Arc<Mutex<Option<L3Handler>>>,
+    pub(super) handler: Arc<Mutex<Option<L3Handler>>>,
     /// Shared with the listeners bound to the client's own address, so that
     /// they report it as it is now, not as it was when they were opened.
     addr: Arc<Mutex<IpPrefix>>,

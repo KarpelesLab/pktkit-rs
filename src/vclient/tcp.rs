@@ -838,6 +838,8 @@ impl Drop for Listener {
 
 /// TCP connection table + tick thread owned by a [`Client`](super::Client).
 pub(crate) struct TcpStack {
+    /// Excludes timer work during a batch of TCP snapshots or restores.
+    tick_lock: Mutex<()>,
     conns: Mutex<HashMap<ConnKey, Arc<ConnState>>>,
     listeners: Mutex<HashMap<u16, Arc<ListenerState>>>,
     sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
@@ -873,6 +875,7 @@ impl TcpStack {
         tuning: Tuning,
     ) -> Arc<TcpStack> {
         let stack = Arc::new(TcpStack {
+            tick_lock: Mutex::new(()),
             conns: Mutex::new(HashMap::new()),
             listeners: Mutex::new(HashMap::new()),
             sink,
@@ -930,6 +933,11 @@ impl TcpStack {
     }
 
     pub fn tick_all(&self) {
+        // A handler may call tick again while packets are being emitted.
+        // Neither that call nor a tick during a snapshot should block.
+        let Ok(_tick) = self.tick_lock.try_lock() else {
+            return;
+        };
         self.tick_at(Instant::now());
     }
 
