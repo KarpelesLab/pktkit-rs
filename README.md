@@ -7,9 +7,10 @@
 
 Zero-copy L2/L3 packet handling toolkit for Rust.
 
-`pktkit` is a feature-gated multi-tool for building virtual network topologies:
-devices, hubs, adapters, NAT, and tunnels that move Ethernet frames and IP
-packets without copying buffers on the hot path.
+`pktkit` builds virtual networks with devices, hubs, adapters, NAT and
+tunnels. Frame and packet views borrow their buffers. Some operations
+need a copy. For example, `L3Hub` copies unicast packets before decrementing
+their TTL or hop limit.
 
 It began as a port of the Go [pktkit](https://github.com/KarpelesLab/pktkit)
 library, which is being discontinued; this crate is where development continues.
@@ -19,11 +20,24 @@ than the Go code, and the design is idiomatic Rust:
 - `Frame` and `Packet` are `#[repr(transparent)]` newtypes around `[u8]`. You hold
   them as `&Frame` / `&mut Frame`, exactly like Go's `[]byte` alias, with no
   per-call allocation.
-- Forwarding uses synchronous callbacks (`Arc<dyn Fn(&Frame) -> io::Result<()>>`),
-  not channels or async, which keeps the hot path zero-cost.
+- Devices forward through synchronous callbacks such as
+  `Arc<dyn Fn(&Frame) -> io::Result<()>>`.
 - Everything beyond the core (`Frame`, `Packet`, `L2Hub`, `L3Hub`, `Pipe`, …)
   lives behind a Cargo feature so a user pulling only the core types pays
   nothing for crypto, OS FFI, or protocol stacks they don't use.
+
+## Getting started
+
+With Rust 1.89 or newer, add the features you need to `Cargo.toml`.
+
+```toml
+[dependencies]
+pktkit = { git = "https://github.com/KarpelesLab/pktkit-rs", branch = "master", features = ["vclient"] }
+```
+
+This selects the development version with TCP snapshots. For the published
+0.1.12 API use `pktkit = "0.1.12"` for core packet types or enable individual
+features. The default feature set has no dependencies.
 
 ## Features
 
@@ -54,16 +68,17 @@ than the Go code, and the design is idiomatic Rust:
 | `qemu`       | QEMU userspace network socket protocol (listener + dialer)                    |
 | `pcap`       | Mirror a device's traffic to a `.pcap` file (`TapL2` / `TapL3`)              |
 | `impair`     | Delay, jitter, loss, duplication, corruption, rate limits, ECN marking      |
-| `tuntap`     | TUN/TAP devices on Linux and macOS                                            |
+| `tuntap`     | TUN/TAP on Linux, Android and Windows, utun on macOS and iOS                  |
 | `afpacket`   | Bind an L2 device to an existing interface (Linux `AF_PACKET`)               |
 | `xdp`        | Linux XDP: load/attach eBPF on a device's RX path, capture chosen IP prefixes |
 | `afxdp`      | Linux AF_XDP zero-copy sockets (builds on `xdp`)                             |
 | `vtcp`       | Pure-Rust TCP engine: CUBIC/BBRv3, RACK-TLP, SACK, ECN, PLPMTUD, Fast Open ([below](#the-tcp-engine-vtcp)) |
 | `slirp`      | Userspace NAT stack routing virtual traffic to real sockets                    |
-| `vclient`    | High-level virtual client: `dial`, `listen`, DNS, minimal HTTP                |
+| `vclient`    | Dual-stack virtual TCP/UDP, DNS, HTTP and stream snapshots                     |
+| `https`      | TLS for the virtual HTTP client, with configured trust roots                   |
 | `nat`        | Packet-level IPv4 NAT + NAT64 + ALGs (FTP, SIP, H.323, PPTP, TFTP, IRC)      |
 | `wg`         | WireGuard tunnel (Noise IK + transport)                                       |
-| `ovpn`       | OpenVPN server (TLS control + AES-CBC/GCM data)                               |
+| `ovpn`       | OpenVPN server with TLS control, AES and ChaCha20-Poly1305                    |
 | `full`       | All of the above                                                              |
 
 `full` builds on every platform. `xdp` and `afxdp` are Linux kernel interfaces
@@ -128,6 +143,17 @@ let client = Client::new(ClientConfig::default().tcp(
 let conn = client.dial_tcp_with_data("10.0.0.1:80".parse()?, b"GET / HTTP/1.0\r\n\r\n")?;
 ```
 
+### TCP snapshots for VMs
+
+Use `vtcp::Conn::snapshot` and `Conn::restore` when driving the TCP engine
+directly. For a socket opened through `vclient`, save `stream.snapshot()?`
+and use `client.restore_tcp(&image)?` on the destination. Both preserve
+in-flight data and rebase timers to the destination clock.
+
+See [the VM integration guide](docs/tcp-snapshots.md) for coordinating
+timers, packet queues and peer state. Run the [working example](examples/tcp_snapshot.rs)
+with `cargo run --features vclient --example tcp_snapshot`.
+
 ### WebAssembly
 
 `full` also builds for `wasm32-unknown-unknown` (browsers, and hosts that
@@ -150,9 +176,10 @@ sockets there, so the crate works as a sans-I/O stack that the embedder drives:
   `ImpairL2::poll` / `ImpairL3::poll`
   (each returns when the next message is due), `dhcp::Client::tick` or
   `L2Adapter::tick` (DHCP retransmission, renewal and expiry),
-  `wg::Handler::poll_timers` (handshake retries, rekeys and keepalives) and
-  `wg::Handler::maintenance`. (`nat::Nat::sweep` is optional: the NAT also
-  expires idle mappings as packets pass through it.)
+  `wg::Handler::poll_timers` and `maintenance` (use `next_timer_deadline`),
+  and `ovpn::Peer::tick` for control retransmissions, keepalives and rekeying.
+  Drive `nat::Nat::tick` when `next_deadline` is due even on a quiet UPnP
+  connection. Idle NAT mappings also expire as traffic passes through.
 
 On `wasm32-unknown-unknown` the clock and the entropy come from the page.
 Supply these imports when you instantiate the module (each one is only
@@ -182,44 +209,52 @@ sender does not own.
 
 ### Dependency policy
 
-`pktkit` depends on:
+The library uses the following dependencies.
 
-- the Rust standard library
+- The Rust standard library
 - `libc` (only when `tuntap`, `afpacket`, `xdp` or `afxdp` is enabled)
 - [`purecrypto`](https://crates.io/crates/purecrypto) for every piece of
-  cryptography — primitives, X.509 and the TLS 1.2 control channel — only when
-  `wg` or `ovpn` is enabled. We do not roll our own crypto.
+  cryptography including TLS, enabled by `wg`, `ovpn` or `https`.
 
-That is the entire tree. Two direct dependencies, **no transitive ones**, no
-vendored C or assembly, and no build scripts.
-
-No async runtime. No framework. No native code beyond `libc`. The default
-build pulls in zero dependencies, and so do the `pcap` and `impair` features.
-The policy is enforced in CI by `cargo-deny` rather than just stated: `ring`,
-`aws-lc-rs`, `openssl-sys` and `rustls` are banned outright, so a second crypto
-implementation cannot slip back in behind a default feature.
-
-## Requirements
-
-Rust 1.89 or newer, edition 2024.
+The all-feature dependency tree has two direct dependencies and no
+transitive ones. The core, `pcap`, `impair`, `vtcp` and `vclient` are
+std-only. CI checks the resolved default and all-feature trees and runs
+`cargo-deny` for advisories, licences and source restrictions.
 
 ## Usage
 
 ### Point-to-point L3
 
-Devices are shared as `Arc`s (the `Arc<T>: L3Device` blanket impl makes this
-ergonomic), and `connect_l3` cross-wires their handlers:
+Connect two endpoints with `connect_l3`. Keep the first endpoint alive
+for the lifetime of the link. A `PipeL3` reflects packets to its handler,
+so two directly connected pipes would form a loop.
 
 ```rust
-use std::net::Ipv4Addr;
-use std::sync::Arc;
-use pktkit::{PipeL3, IpPrefix, connect_l3};
+// requires the vclient feature
+use pktkit::connect_l3;
+use pktkit::vclient::{Client, ClientConfig};
 
-let a = Arc::new(PipeL3::new(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 1).into(), 24)));
-let b = Arc::new(PipeL3::new(IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2).into(), 24)));
-// `a` holds the wiring (and `b`): keep it for as long as the link should last.
-connect_l3(a.clone(), b);
+let a = Client::new(ClientConfig::default().prefix("192.0.2.1/24".parse().unwrap()));
+let b = Client::new(ClientConfig::default().prefix("192.0.2.2/24".parse().unwrap()));
+connect_l3(a.clone(), b.clone());
+let listener = b.listen_tcp(8080).unwrap();
+let tx = a.dial_tcp_nonblocking("192.0.2.2:8080".parse().unwrap()).unwrap();
+let rx = listener.accept().unwrap();
+assert_eq!(tx.write(b"hi").unwrap(), 2);
+let mut buf = [0; 2];
+assert_eq!(rx.read(&mut buf).unwrap(), 2);
+assert_eq!(&buf, b"hi");
 ```
+
+When using an `L3Hub`, keep each port handle alive. Select a gateway with
+`hub.set_default_route_port(&handle)` and check the returned boolean. A
+device may advertise several local addresses or routes, including all
+allowed WireGuard prefixes.
+
+For untrusted payload lengths, use the checked `build::try_build_*` packet
+constructors. They return `InvalidInput` for oversize packets or incompatible
+address families. The corresponding infallible builders panic on invalid input.
+The IPv4 UDP payload limit with a standard header is 65,507 bytes.
 
 ### Virtual LAN with DHCP and NAT
 
@@ -252,9 +287,13 @@ let _gw_handle = hub.connect_arc(gw);
 
 ### Virtual client (TCP + HTTP over the virtual network)
 
-TCP and UDP connections, and so HTTP, travel the virtual network the client is
-wired into. Name resolution does not: `Client::resolve` (which `http_get` uses
-for host names) queries the configured DNS servers from the host's own sockets.
+TCP and UDP travel over the virtual link. DNS uses host sockets by default.
+Set `ClientConfig::virtual_dns(true)` to send queries through the guest
+network, including TCP retries after truncated UDP answers. Configure
+`secondary_prefix` to give one client both IPv4 and IPv6 addresses.
+For TCP path MTU discovery with IPv4 DF, pass
+`Tuning::default().ipv4_dont_fragment(true)` to `ClientConfig::tcp` or
+`slirp::Stack::set_tcp`.
 
 ```rust,ignore
 // requires: --features "vclient"
@@ -272,6 +311,11 @@ let client = Client::new(
 let resp = client.http_get("http://example.com/")?;
 println!("{} {}", resp.status, resp.text());
 ```
+
+For HTTPS on native targets, enable `https` and supply trusted DER-encoded
+X.509 roots using `ClientConfig::tls_roots(vec![std::fs::read("ca.der")?])`.
+Call `http_get` with an `https://` URL. Certificate verification requires
+an explicit trust store. The client does not load the host's CA bundle.
 
 ### WireGuard server with per-peer isolation
 
@@ -305,11 +349,52 @@ adapter.set_allowed_ips(
     vec![IpPrefix::new(Ipv4Addr::new(10, 0, 0, 2).into(), 32)],
 );
 
+if let Some(handler) = adapter.handler() {
+    if let Some(peer) = handler.get_peer_info(&client_public_key) {
+        println!("rx {} tx {} last handshake {:?}",
+                 peer.rx_bytes, peer.tx_bytes, peer.last_handshake_time);
+    }
+    println!("next timer {:?}", handler.next_timer_deadline());
+}
 let udp = UdpSocket::bind("0.0.0.0:51820")?;
 adapter.serve(udp)?;
 ```
 
+### OpenVPN
+
+The server supports P_DATA_V1 and P_DATA_V2 with negotiated peer IDs,
+AES-GCM, AES-CBC with HMAC, and ChaCha20-Poly1305. Use
+`PeerConfig` to push subnet or net30 addressing, routes and DNS.
+The peer ID is checked within the current endpoint. Endpoint migration
+is unsupported.
+
+For a protected control channel, parse the shared static key as
+`ovpn::StaticKey` and pass `ControlProtection::tls_crypt(key)` or
+`ControlProtection::tls_auth(key, hash, direction)?` to
+`ServerConfig::control_protection`, `AdapterConfig::control_protection`
+or `Peer::with_control_protection`. Match the client's mode and key
+direction. The default uses neither outer protection mode.
+
+### TUN and TAP devices
+
+- On Linux, open a kernel device with `Tun::open` or `Tap::open`.
+  On Android transfer ownership of the `VpnService` descriptor to an
+  `OwnedFd` and use `Tun::from_fd(fd, TuntapConfig::default())`.
+  The Linux backend expects bare IP packets without PI or virtio headers.
+- On macOS, `Tun::open` creates a utun. On iOS, adopt an existing utun
+  descriptor with `Tun::from_fd` if your extension supplies one. The Darwin
+  backend handles the four-byte family header. Apple platforms have no
+  kernel TAP backend. Adoption sets `O_NONBLOCK` on the shared open file
+  description, including duplicates, on both Linux and Apple platforms.
+- On Windows, place the matching [Wintun DLL](https://github.com/WireGuard/wintun/blob/master/README.md)
+  beside the executable or in System32. `Tun::open` opens or creates a
+  named adapter. `Tap::open` takes the GUID of an installed TAP-Windows6
+  adapter. Configure host addresses and routes separately.
+
 ### QEMU VM networking
+
+Unix listeners refuse occupied paths. Remove stale sockets only after
+checking that the previous listener has stopped.
 
 ```rust,ignore
 // requires: --features "qemu"
@@ -513,26 +598,22 @@ let cfg = Config::new("eth0")
 
 ## Status
 
-Active development; the API is not yet stable. Most features are functionally
-complete and tested; a few have documented `// TODO(<feature>)` gaps:
+The API is under active development.
 
-- **ovpn**: tls-crypt/tls-auth and fuller PUSH_REPLY negotiation are not yet
-  implemented. (Control-packet retransmission, keepalive and renegotiation
-  timers run from `Peer::tick`, which `ovpn::Server` drives.)
-- **xdp / afxdp**: program codegen, map key layout and ring math are
-  unit-tested, and `src/xdp/kernel_tests.rs` (verifier acceptance) and
-  `tests/xdp_kernel.rs` (the veth datapath) cover the kernel side. They are
-  `#[ignore]`d because they need root, and CI runs them as root against the
-  runner's kernel. A veth exercises copy mode only, so the zero-copy paths
-  stay marked `// TODO(afxdp)`.
-  Zero-copy additionally needs a driver that supports it; `Device::zerocopy()`
-  reports what was actually negotiated.
-- **tuntap**: macOS `utun` is type-checked against the Apple target but not yet
-  exercised on a macOS host.
-- **slirp**: virtual listeners (`Stack::listen`, `Stack::listen6`) drop a SYN
-  when their accept queue is full rather than falling back to SYN cookies.
-- **nat**: UPnP's SOAP control port is served over the in-tree `vtcp` engine,
-  one request per connection; pipelined and chunked requests are not handled.
+- `slirp` uses SYN cookies when the half-open backlog is full. A full
+  accept queue defers handshake completion until the peer retries.
+- UPnP uses `vtcp` for persistent HTTP/1.1 control connections, pipelining
+  and chunked requests. The request limit is 64 KiB including framing
+  and the idle timeout is 30 seconds.
+- CI checks AF_PACKET loopback, XDP verifier acceptance and copy-mode
+  AF_XDP on veth. For real TUN devices and hardware zero-copy, see
+  [platform tests](docs/platform-tests.md). `Device::zerocopy()` reports
+  the negotiated mode.
+- The [WireGuard interoperability test](interop/README.md) exchanges
+  packets with wireguard-go in both directions, with and without a preshared key.
+- With OpenVPN 2.6 installed, run
+  `cargo test --features ovpn --lib openvpn_client_interop -- --ignored`
+  to exercise all three control modes against an independent client.
 
 ## License
 

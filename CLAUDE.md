@@ -132,12 +132,14 @@ For reading the old code, and for the parts of it still worth bringing over.
 
 ## Per-feature notes
 
-- **vtcp**: massive state machine. Aim for RFC-correct behaviour on the
-  happy path; CUBIC and SACK can land in a follow-up commit.
+- **vtcp**: the TCP state machine includes CUBIC, BBR, recovery, SACK and
+  versioned connection snapshots. Keep the wire layout in sync with state
+  changes and test save/restore across controllers.
 - **slirp**: each peer's TCP/UDP connections backed by `std::net::TcpStream`
   / `UdpSocket` from real OS sockets.
-- **vclient**: layer on top of vtcp + UDP; HTTP client is `std::net`-based
-  with a hand-rolled HTTP/1.1 parser.
+- **vclient**: HTTP/1.1 uses virtual TCP with optional purecrypto TLS.
+  DNS supports host sockets and the virtual link. See docs/tcp-snapshots.md
+  for stream checkpoints and driver responsibilities.
 - **nat**: connection-tracking table keyed by 5-tuple. ALGs are independent
   stateless transforms applied at packet boundaries.
 - **xdp / afxdp**: must also build for fullrust

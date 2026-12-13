@@ -1,8 +1,8 @@
 //! Zero-copy L2/L3 packet handling toolkit.
 //!
 //! `pktkit` provides primitives for building virtual network topologies:
-//! devices, hubs, adapters, NAT, and tunnels that move Ethernet frames and IP
-//! packets without copying buffers on the hot path.
+//! devices, hubs, adapters, NAT and tunnels. Frame and packet views borrow
+//! their buffers. Forwarders can copy data when rewriting or queuing it.
 //!
 //! See the crate-level [README](https://github.com/KarpelesLab/pktkit-rs) for
 //! a tour of what each Cargo feature adds. The default build ships only the
