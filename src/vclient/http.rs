@@ -270,11 +270,10 @@ impl Client {
         port: u16,
         deadline: Option<Instant>,
     ) -> io::Result<super::TcpConn> {
-        let prefix = crate::L3Device::addr(self);
         let usable: Vec<IpAddr> = addrs
             .iter()
             .copied()
-            .filter(|ip| super::tcp::local_ip_for(prefix, *ip).is_some())
+            .filter(|ip| self.source_ip(*ip).is_some())
             .collect();
         let mut last = io::Error::new(
             io::ErrorKind::NotFound,

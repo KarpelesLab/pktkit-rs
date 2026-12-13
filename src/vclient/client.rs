@@ -26,8 +26,19 @@ use std::time::Duration;
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ClientConfig {
-    /// IPv4/IPv6 prefix assigned to the client.
+    /// Primary IPv4 or IPv6 address and network of the client.
     pub prefix: Option<IpPrefix>,
+    /// Optional address in the other IP family, for dual-stack TCP and UDP.
+    /// [`L3Device::set_addr`] changes only the primary address. While both
+    /// prefixes have the same family, only the primary one is used.
+    ///
+    /// ```
+    /// use pktkit::vclient::{Client, ClientConfig};
+    /// let client = Client::new(ClientConfig::default()
+    ///     .prefix("192.0.2.2/24".parse().unwrap())
+    ///     .secondary_prefix("2001:db8::2/64".parse().unwrap()));
+    /// ```
+    pub secondary_prefix: Option<IpPrefix>,
     /// DNS servers `Client::resolve` queries, from the host's own sockets.
     /// The client learns none by itself; empty means `resolve` fails.
     pub dns: Vec<IpAddr>,
@@ -55,6 +66,7 @@ pub struct ClientConfig {
 setters! {
     ClientConfig {
         some prefix: IpPrefix;
+        some secondary_prefix: IpPrefix;
         set dns: Vec<IpAddr>;
         some mtu: u32;
         set tcp: Tuning;
@@ -73,6 +85,7 @@ pub struct Client {
     /// Shared with the listeners bound to the client's own address, so that
     /// they report it as it is now, not as it was when they were opened.
     addr: Arc<Mutex<IpPrefix>>,
+    secondary: Option<IpPrefix>,
     pub(super) tcp: Arc<TcpStack>,
     udp: Arc<UdpStack>,
     /// Inbound fragments awaiting the rest of their datagram.
@@ -90,7 +103,7 @@ impl core::fmt::Debug for Client {
 impl Client {
     /// Build a new client.
     pub fn new(cfg: ClientConfig) -> Arc<Client> {
-        let addr = cfg.prefix.unwrap_or_default();
+        let addr = cfg.prefix.or(cfg.secondary_prefix).unwrap_or_default();
         let handler: Arc<Mutex<Option<L3Handler>>> = Arc::new(Mutex::new(None));
 
         // The TCP stack pushes fully-framed IP packets back out the client's
@@ -119,6 +132,7 @@ impl Client {
         let udp = UdpStack::new(sink);
 
         Arc::new(Client {
+            secondary: cfg.secondary_prefix.filter(|p| p.is_valid()),
             cfg: Mutex::new(cfg),
             handler,
             addr: Arc::new(Mutex::new(addr)),
@@ -128,12 +142,11 @@ impl Client {
         })
     }
 
-    /// Listen for inbound virtual TCP connections on `port` at the client's
-    /// own address: whatever that is when each connection arrives, so the
-    /// listener follows the client through a change of address
-    /// ([`set_addr`](L3Device::set_addr), DHCP) rather than keep answering
-    /// for the old one. [`Listener::accept`](super::Listener::accept)
-    /// yields each connection once its handshake completes.
+    /// Listen on `port` at the client's current addresses in both families.
+    /// The listener follows changes made with [`L3Device::set_addr`].
+    /// [`Listener::accept`](super::Listener::accept) yields each connection
+    /// once its handshake completes. [`TcpConn::local_addr`] reports which
+    /// address the peer used.
     pub fn listen_tcp(&self, port: u16) -> Result<super::Listener> {
         self.tcp.listen(self.addr.clone(), port)
     }
@@ -178,8 +191,18 @@ impl Client {
         self.tcp.next_deadline()
     }
 
+    pub(super) fn source_ip(&self, remote: IpAddr) -> Option<IpAddr> {
+        let primary = self.addr();
+        if primary.is_v4() == remote.is_ipv4() {
+            return Some(primary.addr());
+        }
+        self.secondary
+            .filter(|p| p.is_v4() == remote.is_ipv4())
+            .map(IpPrefix::addr)
+    }
+
     pub(super) fn local_ip_for(&self, addr: SocketAddr) -> Result<IpAddr> {
-        tcp::local_ip_for(self.addr(), addr.ip()).ok_or_else(|| {
+        self.source_ip(addr.ip()).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "no local address in the right family for this destination",
@@ -267,7 +290,13 @@ impl L3Device for Client {
         // Inbound from the L3 network: demux to a TCP connection, then a UDP
         // socket. ICMP is only read for path MTU discovery and for a UDP
         // socket's refused datagrams; the rest is dropped.
-        if self.tcp.handle_inbound(pkt, self.addr().addr())
+        // The listener and closed-port reset paths check this address.
+        // Existing flows still use their original endpoints after a change.
+        let ours = pkt
+            .dst_addr()
+            .and_then(|dst| self.source_ip(dst))
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        if self.tcp.handle_inbound(pkt, ours)
             || self.tcp.handle_icmp(pkt)
             || self.udp.handle_icmp(pkt)
         {
@@ -278,6 +307,15 @@ impl L3Device for Client {
     }
     fn addr(&self) -> IpPrefix {
         *self.addr.lock().unwrap()
+    }
+    fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+        let primary = self.addr();
+        if primary.is_valid() {
+            f(primary);
+        }
+        if let Some(other) = self.secondary.filter(|p| p.is_v4() != primary.is_v4()) {
+            f(other);
+        }
     }
     fn set_addr(&self, p: IpPrefix) -> Result<()> {
         *self.addr.lock().unwrap() = p;
@@ -402,6 +440,48 @@ mod tests {
             accepted.read(&mut [0; 4]).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn dual_stack_listener_and_dials_follow_both_addresses() {
+        let client = |first: &str, other: &str| {
+            Client::new(
+                ClientConfig::default()
+                    .prefix(first.parse().unwrap())
+                    .secondary_prefix(other.parse().unwrap()),
+            )
+        };
+        let a = client("192.0.2.1/24", "2001:db8::1/64");
+        let b = client("2001:db8::2/64", "192.0.2.2/24");
+        crate::connect_l3(a.clone(), b.clone());
+        let listener = b.listen_tcp(80).unwrap();
+        let mut conns = Vec::new();
+        for (local, remote) in [
+            ("192.0.2.1", "192.0.2.2:80"),
+            ("2001:db8::1", "[2001:db8::2]:80"),
+        ] {
+            let remote = remote.parse().unwrap();
+            let local: IpAddr = local.parse().unwrap();
+            let udp = a.dial_udp(remote).unwrap();
+            assert_eq!(udp.local_addr().ip(), local);
+            let tcp = a.dial_tcp_timeout(remote, Duration::from_secs(1)).unwrap();
+            let peer = listener.accept().unwrap();
+            assert_eq!(peer.local_addr(), remote);
+            assert_eq!(peer.peer_addr().ip(), local);
+            conns.push((tcp, peer));
+        }
+        a.set_addr("192.0.2.3/24".parse().unwrap()).unwrap();
+        let mut addrs = Vec::new();
+        a.for_each_addr(&mut |p| addrs.push(p.to_string()));
+        assert_eq!(addrs, ["192.0.2.3/24", "2001:db8::1/64"]);
+        for (conn, peer) in conns {
+            conn.write(b"test").unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(1)));
+            let mut buf = [0; 4];
+            assert_eq!(peer.read(&mut buf).unwrap(), 4);
+            assert_eq!(&buf, b"test");
+        }
     }
 
     /// A listener on the client's own address follows it when it changes.

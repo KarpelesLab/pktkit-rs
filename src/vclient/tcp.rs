@@ -779,9 +779,9 @@ impl core::fmt::Debug for Listener {
 }
 
 impl Listener {
-    /// The address this listener is bound to. For one opened with
-    /// [`Client::listen_tcp`](super::Client::listen_tcp), that is the
-    /// client's address as it is now.
+    /// The client's current primary address and the port of this listener.
+    /// A dual-stack listener also accepts connections at the secondary
+    /// address. [`TcpConn::local_addr`] reports the actual destination.
     pub fn local_addr(&self) -> SocketAddr {
         SocketAddr::new(self.state.local_ip(), self.state.local_port)
     }
@@ -1812,15 +1812,6 @@ pub(crate) fn pick_port(
         io::ErrorKind::AddrNotAvailable,
         "no free ephemeral port",
     ))
-}
-
-/// Compute the local IP for a connection from the client's prefix.
-pub(crate) fn local_ip_for(prefix: IpPrefix, remote: IpAddr) -> Option<IpAddr> {
-    match (prefix.addr(), remote) {
-        (IpAddr::V4(_), IpAddr::V4(_)) if prefix.is_v4() => Some(prefix.addr()),
-        (IpAddr::V6(_), IpAddr::V6(_)) if prefix.is_v6() => Some(prefix.addr()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
