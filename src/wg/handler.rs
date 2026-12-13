@@ -110,8 +110,8 @@ pub(crate) fn replaying_accepted() -> bool {
 pub type UnknownPeerFn = Arc<dyn Fn(NoisePublicKey, SocketAddr, &[u8]) + Send + Sync + 'static>;
 
 /// Told which peers a handler has just dropped from its table, and by
-/// which handler. What a [`Server`](crate::wg::Server) or
-/// [`Adapter`](crate::wg::Adapter) keeps per peer has to go with them: a
+/// which handler. What a `Server` or
+/// `Adapter` keeps per peer has to go with them: a
 /// handler also drops peers by itself (expired ones, in maintenance or to
 /// make room for a newcomer), and without being told, those two kept an
 /// endpoint and a device for every key ever accepted.
@@ -139,7 +139,7 @@ pub struct Config {
     pub load_threshold: Option<usize>,
 
     /// Peers [`Handler::accept_unknown_peer`] (and
-    /// [`Adapter::accept_unknown_peer`](crate::wg::Adapter::accept_unknown_peer))
+    /// `Adapter::accept_unknown_peer`)
     /// will take the handler to: past this many authorized peers, a new one
     /// is refused. An `on_unknown_peer` that accepts every key would
     /// otherwise let anyone grow the peer table without end, one fresh key
@@ -449,7 +449,7 @@ impl Handler {
     /// Refreshing a known peer clears any [expiry](Self::set_peer_expiry),
     /// so a peer that lapsed can be authorized again. A preshared key it
     /// already has is kept: dropping it here would quietly weaken the
-    /// handshake, and [`Adapter::add_peer`](crate::wg::Adapter::add_peer)
+    /// handshake, and `Adapter::add_peer`
     /// calls this on every identity. Use [`remove_peer`](Self::remove_peer)
     /// first to take the key away.
     ///
@@ -511,7 +511,7 @@ impl Handler {
 
     /// Install (or replace) the callback invoked when a handshake arrives from
     /// an unauthorized peer. Lets callers set the hook after construction —
-    /// notably the [`Adapter`](crate::wg::Adapter) applies it to every handler
+    /// notably the `Adapter` applies it to every handler
     /// in multi-handler mode.
     pub fn set_on_unknown_peer(&self, cb: UnknownPeerFn) {
         *self.on_unknown_peer.lock().expect("unknown lock") = Some(cb);
@@ -893,7 +893,7 @@ impl Handler {
     /// handshakes abandoned after `REKEY_ATTEMPT_TIME`. Call it when
     /// [`next_timer_deadline`](Self::next_timer_deadline) comes due, or
     /// every 100 ms or so: called early, it does nothing.
-    /// [`Server`](crate::wg::Server) does it for you; without one, the
+    /// `Server` does it for you; without one, the
     /// caller sends each packet to the peer's endpoint.
     pub fn poll_timers(&self) -> Vec<TimerAction> {
         self.poll_timers_at(Instant::now())
@@ -976,7 +976,7 @@ impl Handler {
     /// [`set_persistent_keepalive`](Self::set_persistent_keepalive). A
     /// driver making those calls on its own thread recomputes the deadline
     /// after each; one making them elsewhere has to wake the sleeper, as
-    /// [`Server`](crate::wg::Server) does.
+    /// `Server` does.
     pub fn next_timer_deadline(&self) -> Option<Instant> {
         let now = Instant::now();
         earliest(self.timers_deadline_at(now), self.maintenance_deadline())

@@ -13,12 +13,12 @@
 //!   data channel kept for the transition window.
 //! - Data channel: AES-256/128-GCM (AEAD) and AES-CBC + HMAC.
 //! - Replay window, PKCS#7 padding, control-packet framing.
-//! - UDP and TCP [`Server`]; per-peer [`Adapter`] over an `L3Connector` (tun)
-//!   or `L2Connector` (tap).
+//! - On native targets, a UDP and TCP `Server` and a per-peer `Adapter`
+//!   over an `L3Connector` (tun) or `L2Connector` (tap).
 //!
 //! Timers -- control-packet retransmission, handshake window, keepalive,
 //! renegotiation -- are driven by [`Peer::tick`] (wired into the
-//! [`Server`]'s maintenance loop), and peer-info / repeated `PUSH_REQUEST`
+//! `Server`'s maintenance loop), and peer-info / repeated `PUSH_REQUEST`
 //! control messages are handled after authentication.
 //!
 //! Not implemented:

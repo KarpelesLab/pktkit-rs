@@ -6,7 +6,7 @@
 //! and starting a new handshake when sent data draws no reply. The handler is
 //! sans-I/O, so the timers only record what happened;
 //! [`Handler::poll_timers`](crate::wg::Handler::poll_timers) turns that into
-//! packets for the caller to send. [`Server`](crate::wg::Server) polls it from
+//! packets for the caller to send. `Server` polls it from
 //! its maintenance thread; without threads (`wasm32`), poll it from a timer.
 
 use crate::time::Instant;

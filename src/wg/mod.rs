@@ -1,7 +1,6 @@
 //! WireGuard tunnel: Noise IKpsk2 handshake + ChaCha20-Poly1305 transport.
 //!
-//! This module is a Rust port of the Go `wg` package. Use [`Adapter`] for the
-//! one-line setup that bridges WireGuard peers into a pktkit
+//! On native targets, use `Adapter` to bridge WireGuard peers into a pktkit
 //! [`L3Connector`](crate::L3Connector). For lower-level control, use
 //! [`Handler`] directly (one identity) or [`MultiHandler`] (multiple
 //! identities sharing a single UDP socket).

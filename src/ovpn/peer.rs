@@ -138,11 +138,11 @@ fn wipe_string(s: &mut str) {
 #[non_exhaustive]
 pub struct PeerConfig {
     /// Tunnel address assigned to the client. In tun mode the
-    /// [`Adapter`](super::Adapter) passes on only packets from this address
+    /// `Adapter` passes on only packets from this address
     /// or from one of the [`iroutes`](Self::iroutes); any other source is
     /// dropped, as OpenVPN drops it ("bad source address from client").
     /// In tap mode it is the only address the client's ARP and IPv6
-    /// neighbour discovery may claim (see [`Adapter`](super::Adapter)).
+    /// neighbour discovery may claim (see `Adapter`).
     pub ip: std::net::IpAddr,
     /// Peer/gateway address used in the net30 topology push (tun mode).
     pub gateway: std::net::IpAddr,
@@ -153,7 +153,7 @@ pub struct PeerConfig {
     /// Networks behind the client (OpenVPN's `iroute`), whose hosts it may
     /// send for in tun mode as well as its own address. Empty by default.
     ///
-    /// This only widens what the [`Adapter`](super::Adapter) accepts from
+    /// This only widens what the `Adapter` accepts from
     /// the client. Traffic *to* these networks reaches the client when the
     /// connector sends it to the client's device: the device names one
     /// address, so a connector that routes by device address, such as an
@@ -188,17 +188,17 @@ impl PeerConfig {
 /// Authentication callback: given the credentials, return the IP config to push
 /// or an error to reject the connection.
 ///
-/// Threading: the [`Server`](super::Server) calls it on auth threads of
+/// Threading: the `Server` calls it on auth threads of
 /// its own, with no lock held -- the way OpenVPN defers authentication to a
 /// plugin or script (`KS_AUTH_DEFERRED`). It may take its time (asking an
 /// auth backend, say) without holding up other clients, and may call back
 /// into the server, `send_to_peer` included. At most
-/// [`max_auth_threads`](super::ServerConfig::max_auth_threads) calls run at
+/// `ServerConfig::max_auth_threads` calls run at
 /// once, and one client's run one at a time; the others wait their turn.
 /// The client's handshake window bounds how long it has, waiting included:
 /// a verdict that comes later is discarded, along with the session. A
 /// panic counts as a refusal. It can still be running when
-/// [`Server::close`](super::Server::close) returns.
+/// `Server::close` returns.
 ///
 /// A [`Peer`] used on its own calls it inline, from
 /// [`handle_packet`](Peer::handle_packet), unless
@@ -577,7 +577,7 @@ impl Peer {
     /// The OpenVPN reliable layer must re-send `P_CONTROL` packets that the
     /// peer has not ACKed within a timeout (~1s, backing off exponentially).
     /// Because the crate is caller-driven (no per-peer background thread), the
-    /// server/[`Adapter`](super::Adapter) must call this on a timer — roughly
+    /// server/`Adapter` must call this on a timer — roughly
     /// once per retransmit interval (~1s) — for each live peer. Returns the
     /// datagrams to re-send in [`PeerOutput`]`::send`. As in OpenVPN, a
     /// packet is retried for as long as its key lives: a lost ACK alone never

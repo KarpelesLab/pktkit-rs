@@ -86,7 +86,7 @@ impl MultiHandler {
     /// A snapshot of the members. Everything that calls into a handler
     /// iterates over one rather than holding the lock: a handler may run
     /// the unknown-peer callback, which may come back here (say, through
-    /// [`Adapter::accept_unknown_peer`](crate::wg::Adapter::accept_unknown_peer)),
+    /// `Adapter::accept_unknown_peer`),
     /// and a second read lock taken while a writer waits deadlocks.
     pub fn handlers(&self) -> Vec<Arc<Handler>> {
         self.handlers.read().expect("multihandler lock").clone()
