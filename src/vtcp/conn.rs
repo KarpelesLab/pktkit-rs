@@ -1025,9 +1025,7 @@ impl Conn {
     /// Images include payloads, sequence numbers and Fast Open cookies.
     /// Protect their confidentiality and authenticity like the VM's memory.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut w = super::snapshot::Writer::new(b"VTCP", wall_clock());
-        self.save_into(&mut w);
-        w.finish()
+        self.snapshot_writer(b"VTCP", wall_clock()).finish()
     }
 
     /// Resume a [`snapshot`](Self::snapshot) without a handshake or any I/O.
@@ -1048,9 +1046,19 @@ impl Conn {
         Ok(conn)
     }
 
-    pub(crate) fn save_into(&self, w: &mut super::snapshot::Writer) {
+    pub(crate) fn snapshot_writer(&self, magic: &[u8; 4], now: Instant) -> super::snapshot::Writer {
+        // Allow for the connection, controller and stream metadata before
+        // writing the first byte. Appending them after a large queue that
+        // just filled the allocation would otherwise double its capacity.
+        let capacity = 2048
+            + self.send_buf.as_ref().map_or(0, |s| s.data().len())
+            + self.recv_buf.as_ref().map_or(0, RecvBuf::snapshot_bytes)
+            + self.score.snapshot_bytes()
+            + self.syn_data.len();
+        let mut w = super::snapshot::Writer::new(magic, now, capacity);
         w.put(self);
         w.put(&self.grown);
+        w
     }
 
     pub(crate) fn load_from(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
@@ -5697,6 +5705,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reserves_for_buffered_bytes_without_doubling() {
+        freeze();
+        let mut a = Conn::new(cfg(40172, 80).send_buf_size(1 << 20));
+        let mut b = Conn::new(cfg(80, 40172).recv_buf_size(1 << 20));
+        drive_handshake(&mut a, &mut b);
+        let (accepted, packets) = a.write(&vec![1; 1 << 20]);
+        assert_eq!(accepted, 1 << 20);
+        // Leave a hole, so the receiver has both readable bytes and
+        // out-of-order ranges. The sender still holds the whole write.
+        assert!(packets.len() >= 3);
+        deliver(&mut b, &packets[..1]);
+        deliver(&mut b, &packets[2..]);
+        for c in [a, b] {
+            let image = c.snapshot();
+            assert!(image.capacity() - image.len() < 4096);
+            assert_eq!(Conn::restore(&image).unwrap().snapshot(), image);
+        }
+    }
+
+    #[test]
     fn snapshot_preserves_handshake_deadlines_and_pending_close() {
         freeze();
         let mut a = Conn::new(cfg(40172, 80).enable_timestamps(true));
@@ -5872,7 +5900,7 @@ mod tests {
             Conn::restore(&bytes).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
-        let unknown = super::super::snapshot::Writer::new(b"NOPE", clock()).finish();
+        let unknown = super::super::snapshot::Writer::new(b"NOPE", clock(), 16).finish();
         assert!(Conn::restore(&unknown).is_err());
     }
 

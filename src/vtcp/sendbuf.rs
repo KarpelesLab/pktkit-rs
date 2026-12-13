@@ -46,7 +46,7 @@ impl SendBuf {
 
     /// The unacknowledged and unsent data, from SND.UNA on.
     #[inline]
-    fn data(&self) -> &[u8] {
+    pub(super) fn data(&self) -> &[u8] {
         &self.buf[self.head..]
     }
 

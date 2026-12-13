@@ -4,7 +4,7 @@ use super::{Conn, ConnKey, ConnState, TcpConn, would_block};
 use crate::L3Device;
 use crate::time::Instant;
 use crate::vclient::Client;
-use crate::vtcp::snapshot::{Reader, Writer, invalid};
+use crate::vtcp::snapshot::{Reader, invalid};
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, TryLockError, atomic::Ordering};
 
@@ -31,8 +31,7 @@ impl TcpConn {
         if out.emitting || !out.queue.is_empty() {
             return Err(would_block("TCP packets are still being delivered"));
         }
-        let mut w = Writer::new(MAGIC, Instant::now());
-        conn.save_into(&mut w);
+        let mut w = conn.snapshot_writer(MAGIC, Instant::now());
         w.put(&cs.opened);
         w.put(&*cs.time_wait_since.lock().unwrap());
         w.put(&cs.connected.load(Ordering::Acquire));
@@ -47,6 +46,10 @@ impl TcpConn {
         w.put(&*self.read_timeout.lock().unwrap());
         w.put(&*self.write_timeout.lock().unwrap());
         w.put(&self.nonblocking.load(Ordering::Relaxed));
+        // The CRC only reads our private copy. Don't hold up the stack
+        // while checksumming a potentially large stream.
+        drop(out);
+        drop(conn);
         Ok(w.finish())
     }
 }

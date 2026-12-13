@@ -437,6 +437,14 @@ impl RecvBuf {
         self.buf.len()
     }
 
+    /// Reserve for the unread bytes and out-of-order ranges. On the wire
+    /// each range carries its offset, sequence number and byte count.
+    pub(super) fn snapshot_bytes(&self) -> usize {
+        self.readable()
+            + (self.ooo_mem - self.ooo.len() * RANGE_OVERHEAD)
+            + self.ooo.len() * (8 + 4 + 8)
+    }
+
     /// RCV.NXT — next expected sequence number.
     #[inline]
     pub fn nxt(&self) -> u32 {

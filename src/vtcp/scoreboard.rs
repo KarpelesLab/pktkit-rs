@@ -220,6 +220,14 @@ pub(crate) struct Scoreboard {
 }
 
 impl Scoreboard {
+    /// Space estimate for the variable part of a checkpoint. Count actual
+    /// entries so bursts of short segments and retransmissions are covered.
+    pub(super) fn snapshot_bytes(&self) -> usize {
+        self.segs.len() * size_of::<Seg>()
+            + self.tq.len() * size_of::<TxRec>()
+            + self.lost_set.len() * size_of::<u64>()
+    }
+
     /// An empty scoreboard, with SND.UNA at `una`.
     pub fn new(una: u32, now: Instant) -> Self {
         Self {

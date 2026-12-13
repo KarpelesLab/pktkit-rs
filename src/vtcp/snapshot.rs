@@ -18,8 +18,11 @@ pub(crate) fn invalid() -> io::Error {
 }
 
 fn checksum(bytes: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
+    // Slicing-by-eight CRC-32. Lane k accounts for one byte followed
+    // by k zero bytes, so the eight lookups can proceed independently.
+    // This is the same reflected polynomial and byte order as v1.
+    static TABLE: [[u32; 256]; 8] = {
+        let mut table = [[0; 256]; 8];
         let mut n = 0;
         while n < 256 {
             let mut c = n as u32;
@@ -28,14 +31,38 @@ fn checksum(bytes: &[u8]) -> u32 {
                 c = (c >> 1) ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 };
                 bit += 1;
             }
-            table[n] = c;
+            table[0][n] = c;
             n += 1;
+        }
+        let mut k = 1;
+        while k < 8 {
+            let mut n = 0;
+            while n < 256 {
+                let c = table[k - 1][n];
+                table[k][n] = (c >> 8) ^ table[0][c as u8 as usize];
+                n += 1;
+            }
+            k += 1;
         }
         table
     };
-    !bytes.iter().fold(!0u32, |crc, &b| {
-        (crc >> 8) ^ TABLE[(crc as u8 ^ b) as usize]
-    })
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    let mut crc = !0u32;
+    for block in blocks {
+        let [a, b, c, d, e, f, g, h] = (u64::from_le_bytes(*block) ^ u64::from(crc)).to_le_bytes();
+        crc = TABLE[7][a as usize]
+            ^ TABLE[6][b as usize]
+            ^ TABLE[5][c as usize]
+            ^ TABLE[4][d as usize]
+            ^ TABLE[3][e as usize]
+            ^ TABLE[2][f as usize]
+            ^ TABLE[1][g as usize]
+            ^ TABLE[0][h as usize];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ TABLE[0][(crc as u8 ^ byte) as usize];
+    }
+    !crc
 }
 
 pub(crate) struct Writer {
@@ -44,11 +71,12 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new(magic: &[u8; 4], now: Instant) -> Self {
+    pub(super) fn new(magic: &[u8; 4], now: Instant, capacity: usize) -> Self {
         let mut w = Self {
-            bytes: magic.to_vec(),
+            bytes: Vec::with_capacity(capacity),
             now,
         };
+        w.bytes.extend_from_slice(magic);
         w.put(&VERSION);
         w
     }
@@ -335,7 +363,13 @@ impl<T: Wire, const N: usize> Wire for [T; N] {
         T::encode_slice(self, w);
     }
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        T::decode_vec(r, N)?.try_into().map_err(|_| invalid())
+        // Fixed-size arrays in a checkpoint are small (addresses, rate
+        // samples and counters). Decode them without a temporary Vec.
+        let mut values = [const { None }; N];
+        for slot in &mut values {
+            *slot = Some(r.get()?);
+        }
+        Ok(values.map(Option::unwrap))
     }
 }
 impl<T: Wire> Wire for Vec<T> {
@@ -401,21 +435,35 @@ mod tests {
     use crate::vtcp::{Conn, ConnConfig};
 
     #[test]
+    fn snapshot_crc_matches_v1_for_unaligned_input_and_every_tail() {
+        let data: Vec<u8> = (0..=255).collect();
+        for start in 0..8 {
+            let mut crc = !0u32;
+            for end in start..data.len() {
+                assert_eq!(checksum(&data[start..end]), !crc);
+                crc ^= u32::from(data[end]);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+                }
+            }
+        }
+    }
+
+    #[test]
     fn snapshot_checks_version_lengths_and_trailing_bytes() {
         assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
-        let mut w = Writer::new(b"VTCP", Instant::now());
+        let mut w = Writer::new(b"VTCP", Instant::now(), 16);
         w.bytes[4] += 1;
         assert_eq!(
             Conn::restore(&w.finish()).unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        let mut w = Writer::new(b"VTCP", Instant::now());
+        let mut w = Writer::new(b"VTCP", Instant::now(), 16);
         w.put(&u64::MAX);
         let b = w.finish();
         let mut r = Reader::new(b"VTCP", &b, Instant::now()).unwrap();
         assert!(r.get::<Vec<u8>>().is_err());
-        let mut w = Writer::new(b"VTCP", Instant::now());
-        Conn::new(ConnConfig::default()).save_into(&mut w);
+        let mut w = Conn::new(ConnConfig::default()).snapshot_writer(b"VTCP", Instant::now());
         w.put(&1u8);
         assert!(Conn::restore(&w.finish()).is_err());
     }
