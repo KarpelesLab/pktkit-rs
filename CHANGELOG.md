@@ -6,6 +6,34 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
+
+### Other
+
+- Document route invalidation and the network performance improvements
+- Grow contiguous TCP reassembly ranges without temporary vectors
+- Specialize IPv4 and pseudo-header checksums and measure unaligned tails
+- Run stack benchmarks in CI and compile portable test targets on WebAssembly
+- Reuse bounded TCP ingress buffers and only check tuple replacement on opening SYNs
+- Share session lookups and clock reads with WireGuard transport timers
+- Schedule SLIRP connections by deadline and batch bridge lifecycle checks
+- Encode negotiated TCP timestamps without temporary vectors on the in-order path
+- Share WireGuard identity snapshots and wake drivers for newly added timers
+- Reuse bounded L3 forwarding storage across packets and skip expired copies
+- Build vclient TCP packets in place with IP headroom excluded from checkpoints
+- Keep indexed virtual-client and VPN routes current across address and AllowedIPs changes
+- Index WireGuard peer, handshake and session expiry for bounded maintenance
+- Benchmark routing, snapshots, virtual streams, NAT and WireGuard with separate allocation counts
+- Index L3 addresses and longest prefixes with live route invalidation
+- Marshal outgoing TCP segments directly from the send buffer
+- Dispatch only due virtual TCP timers and index TIME-WAIT age across restore
+- Reuse bounded ECN buffers and borrow marks while queueing TCP output
+- Index live WireGuard timers and poll only peers with due work
+- Accelerate v1 TCP checkpoint CRC and reserve for the live stream before encoding
+- Build UDP directly in the virtual client's IPv4 or IPv6 packet
+- Sum bulk Internet checksums in native words with bounded carries
+- Share L3Hub port snapshots across forwarding calls
+
 ### Added
 
 - Custom L3 devices can opt into indexed routing with `L3Device::route_changes`
