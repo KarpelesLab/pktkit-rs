@@ -576,14 +576,15 @@ impl Listener {
             .then(|| PeerSlot(self.peers.clone()))
     }
 
-    /// Bind a Unix-domain listener. Any stale socket file at `path` is
-    /// removed first.
+    /// Bind a Unix-domain listener at a new path. An existing directory
+    /// entry is left intact, even if it looks like a stale socket. Only
+    /// the caller knows when all users of a path have stopped. Remove a
+    /// socket you own explicitly after the listener has shut down.
     ///
     /// Reports `ErrorKind::Unsupported` on platforms without Unix-domain
     /// sockets; use [`bind_tcp`](Self::bind_tcp) there.
     #[cfg(unix)]
     pub fn bind_unix(path: impl AsRef<Path>) -> Result<Listener> {
-        let _ = std::fs::remove_file(path.as_ref());
         Ok(UnixListener::bind(path)?.into())
     }
 
@@ -1011,6 +1012,28 @@ mod tests {
         drop(client);
         let _ = done.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unix_bind_preserves_occupied_paths() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = std::env::temp_dir().join(format!("pktkit-bind-{}", std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("peer");
+        std::fs::write(&path, b"keep").unwrap();
+        assert!(Listener::bind_unix(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep");
+        std::fs::remove_file(&path).unwrap();
+
+        let live = Listener::bind_unix(&path).unwrap();
+        assert!(Listener::bind_unix(&path).is_err());
+        let _peer = UnixStream::connect(&path).unwrap();
+        drop(live);
+        assert!(Listener::bind_unix(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
