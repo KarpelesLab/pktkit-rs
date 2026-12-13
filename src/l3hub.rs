@@ -59,7 +59,9 @@ fn next_port_id() -> u64 {
 /// Exceeded once [`set_icmp_source`](Self::set_icmp_source) gives it an
 /// address. Flooded broadcast and multicast pass unchanged, as on a link.
 pub struct L3Hub {
-    ports: RwLock<Vec<Arc<Port>>>,
+    // Forwarding takes one reference and releases the lock before any
+    // device callback. Copy only when a membership change races a reader.
+    ports: RwLock<Arc<Vec<Arc<Port>>>>,
     default_route: Mutex<Option<u64>>,
     stats: HubStats,
     icmp_source: Mutex<(Option<Ipv4Addr>, Option<Ipv6Addr>)>,
@@ -83,7 +85,7 @@ impl L3Hub {
     /// Create an empty L3 routing hub.
     pub fn new() -> L3Hub {
         L3Hub {
-            ports: RwLock::new(Vec::new()),
+            ports: RwLock::new(Arc::new(Vec::new())),
             default_route: Mutex::new(None),
             stats: HubStats::new(),
             icmp_source: Mutex::new((None, None)),
@@ -112,7 +114,7 @@ impl L3Hub {
             id,
             strict_rpf: AtomicBool::new(false),
         });
-        self.ports.write().unwrap().push(port);
+        Arc::make_mut(&mut self.ports.write().unwrap()).push(port);
 
         let hub = Arc::downgrade(self);
         let h: L3Handler = Arc::new(move |p: &Packet| {
@@ -244,7 +246,7 @@ impl L3Hub {
             }
         };
 
-        let ports: Vec<Arc<Port>> = self.ports.read().unwrap().clone();
+        let ports = self.ports.read().unwrap().clone();
 
         // A detached device may still hold the handler it was given; what
         // it sends is no longer the hub's to route.
@@ -270,7 +272,7 @@ impl L3Hub {
         // still ends a flooding loop.
         if pkt.is_broadcast() || pkt.is_multicast() {
             let mut sent = 0u64;
-            for p in &ports {
+            for p in ports.iter() {
                 if p.id != source_id && self.stats.sent(p.dev.send(pkt)) {
                     sent += 1;
                 }
@@ -419,7 +421,7 @@ impl L3Hub {
             if *dr == Some(id) {
                 *dr = None;
             }
-            ports.remove(index)
+            Arc::make_mut(&mut ports).remove(index)
         };
         drop(removed);
     }
@@ -523,6 +525,24 @@ mod tests {
         p[12..16].copy_from_slice(&src);
         p[16..20].copy_from_slice(&dst);
         p
+    }
+
+    #[test]
+    fn flood_keeps_its_port_snapshot_across_reentrant_detach() {
+        let hub = Arc::new(L3Hub::new());
+        let source = hub.connect(sink("10.0.0.1/24"));
+        let first = Arc::new(PipeL3::new("10.0.0.2/24".parse().unwrap()));
+        let _first = hub.connect(first.clone());
+        let last = sink("10.0.0.3/24");
+        let handle = hub.connect(last.clone());
+        first.set_handler(Arc::new(move |_| {
+            handle.close();
+            Ok(())
+        }));
+        let buf = v4([10, 0, 0, 1], [255; 4]);
+        hub.route(Packet::from_slice(&buf), source.id);
+        hub.route(Packet::from_slice(&buf), source.id);
+        assert_eq!(count(&last), 1);
     }
 
     #[test]
