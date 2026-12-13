@@ -490,9 +490,7 @@ impl Server {
         if let Some(mh) = self.multi_handler.as_ref() {
             mh.timers_deadline()
         } else {
-            self.handler
-                .as_ref()
-                .and_then(|h| h.timers_deadline_at(Instant::now()))
+            self.handler.as_ref().and_then(|h| h.timers_deadline())
         }
     }
 

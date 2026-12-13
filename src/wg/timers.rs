@@ -61,6 +61,9 @@ pub enum TimerAction {
 /// Timer state for one peer.
 #[derive(Debug, Default)]
 pub(crate) struct PeerTimers {
+    /// The entry in the handler's timer index. Only changed while holding
+    /// this peer's timers lock and published before that lock is released.
+    pub scheduled: Option<Instant>,
     /// When the current handshake attempt began; `None` when not trying.
     pub attempt_started: Option<Instant>,
     /// Retries of the current attempt so far.
@@ -204,13 +207,21 @@ impl PeerTimers {
         }
     }
 
-    /// No later than any timer of this peer acts, whatever the session
-    /// state: what a sleeping driver is woken for when a timer is armed.
-    pub fn earliest(&self, now: Instant) -> Option<Instant> {
-        earliest(
-            earliest(self.handshake_deadline(now), self.confirm_deadline()),
-            self.persistent_deadline(now),
-        )
+    /// When the next poll can advance any timer. Without a session, a
+    /// persistent keepalive can only ask for a handshake or clear the
+    /// passive keepalive. Leaving it armed once both are done would make
+    /// the timer driver spin while the handshake is rate limited.
+    pub fn deadline(
+        &self,
+        now: Instant,
+        authorized: bool,
+        has_session: impl FnOnce() -> bool,
+    ) -> Option<Instant> {
+        let confirm = self.confirm_deadline();
+        let persistent = self.persistent_deadline(now).filter(|_| {
+            confirm.is_some() || (authorized && (!self.want_handshake || has_session()))
+        });
+        earliest(earliest(self.handshake_deadline(now), confirm), persistent)
     }
 }
 

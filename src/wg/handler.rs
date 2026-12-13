@@ -6,7 +6,7 @@
 //! all I/O happens in [`super::server::Server`].
 
 use crate::time::Instant;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use std::io;
 use std::net::SocketAddr;
@@ -117,9 +117,8 @@ pub type UnknownPeerFn = Arc<dyn Fn(NoisePublicKey, SocketAddr, &[u8]) + Send + 
 /// endpoint and a device for every key ever accepted.
 pub(crate) type PeerRemovedFn = dyn Fn(&Handler, &[NoisePublicKey]) + Send + Sync;
 
-/// Told, after anything changes a peer's timers, of an instant no later than
-/// the earliest of them now comes due. A driver sleeping until later than
-/// that has to wake and ask [`Handler::next_timer_deadline`] again.
+/// Told when a peer's next timer comes due sooner. A driver sleeping until
+/// later has to wake and ask [`Handler::next_timer_deadline`] again.
 pub(crate) type TimersChangedFn = dyn Fn(Instant) + Send + Sync;
 
 /// Per-handler configuration.
@@ -256,6 +255,10 @@ struct PeerCounters {
     tx_packets: AtomicU64,
 }
 
+/// The key breaks ties when many peers share a deadline. There is at
+/// most one entry per peer, even when its timers change on every packet.
+type PeerTimes = BTreeSet<(Instant, [u8; crate::wg::constants::NOISE_PUBLIC_KEY_SIZE])>;
+
 /// Internal per-peer record.
 struct PeerEntry {
     public_key: NoisePublicKey,
@@ -282,6 +285,10 @@ struct PeerEntry {
 }
 
 impl PeerEntry {
+    fn authorized(&self, now: Instant) -> bool {
+        self.expires_at.is_none_or(|expiry| now <= expiry)
+    }
+
     fn new(key: NoisePublicKey, psk: NoisePresharedKey, has_psk: bool) -> PeerEntry {
         PeerEntry {
             public_key: key,
@@ -384,8 +391,11 @@ pub struct Handler {
     tombstones: Mutex<Tombstones>,
     /// Who to tell when timers change, held weakly as `removal_hooks` are.
     /// The flag spares the transport path the lock while nobody listens.
-    timer_hooks: Mutex<Vec<Weak<TimersChangedFn>>>,
+    timer_hooks: Mutex<Arc<Vec<Weak<TimersChangedFn>>>>,
     has_timer_hooks: AtomicBool,
+    /// Taken last, after peers and the individual peer's timers. A poll
+    /// snapshots only due keys and drops this lock before calling out.
+    timers: Mutex<PeerTimes>,
 }
 
 impl std::fmt::Debug for Handler {
@@ -429,6 +439,7 @@ impl Handler {
             removal_hooks: Mutex::default(),
             tombstones: Mutex::default(),
             timer_hooks: Mutex::default(),
+            timers: Mutex::default(),
             has_timer_hooks: AtomicBool::new(false),
         }))
     }
@@ -458,11 +469,12 @@ impl Handler {
     /// with [`accept_unknown_peer`](Self::accept_unknown_peer) are dropped
     /// by the handler itself.
     pub fn add_peer(&self, peer_key: NoisePublicKey) {
-        self.add_peer_locked(
+        let due = self.add_peer_locked(
             &mut self.peers.write().expect("peers lock"),
             peer_key,
             false,
         );
+        self.notify_timer(due);
     }
 
     fn add_peer_locked(
@@ -470,19 +482,20 @@ impl Handler {
         peers: &mut HashMap<NoisePublicKey, PeerEntry>,
         peer_key: NoisePublicKey,
         accepted_unknown: bool,
-    ) {
+    ) -> Option<Instant> {
         match peers.get_mut(&peer_key) {
             // Update in place, as add_peer_with_psk does, to keep the replay
             // state. Accepting a peer the operator added does not hand it
             // over to the handler's own pruning.
             Some(p) => {
-                p.expires_at = None;
                 p.accepted_unknown &= accepted_unknown;
+                self.update_expiry(p, None)
             }
             None => {
                 let mut p = self.new_entry(peer_key, NoisePresharedKey::zero(), false);
                 p.accepted_unknown = accepted_unknown;
                 peers.insert(peer_key, p);
+                None
             }
         }
     }
@@ -505,6 +518,9 @@ impl Handler {
         key: &NoisePublicKey,
     ) {
         if let Some(p) = peers.remove(key) {
+            if let Some(d) = p.timers.lock().expect("timers lock").scheduled {
+                self.timers.lock().expect("timer index").remove(&(d, key.0));
+            }
             self.tombstones.lock().expect("tombstones lock").record(&p);
         }
     }
@@ -522,21 +538,24 @@ impl Handler {
     /// [`add_peer`](Self::add_peer), the peer stays until removed.
     pub fn add_peer_with_psk(&self, peer_key: NoisePublicKey, psk: NoisePresharedKey) {
         let mut peers = self.peers.write().expect("peers lock");
-        match peers.get_mut(&peer_key) {
+        let due = match peers.get_mut(&peer_key) {
             // Update in place: replacing the entry would forget the peer's
             // last initiation timestamp, and a captured initiation could
             // then be replayed once.
             Some(p) => {
                 p.preshared_key = psk;
                 p.has_psk = true;
-                p.expires_at = None;
                 p.accepted_unknown = false;
+                self.update_expiry(p, None)
             }
             None => {
                 let p = self.new_entry(peer_key, psk, true);
                 peers.insert(peer_key, p);
+                None
             }
-        }
+        };
+        drop(peers);
+        self.notify_timer(due);
     }
 
     /// Remove a peer and tear down all session state belonging to it,
@@ -546,8 +565,8 @@ impl Handler {
     /// timestamp is remembered (for the last few thousand keys removed), so
     /// an initiation recorded before cannot be replayed once it is back.
     pub fn remove_peer(&self, peer_key: &NoisePublicKey) {
-        // Deauthorize first: install() checks authorization under the
-        // sessions lock, so a handshake finishing concurrently either sees
+        // Deauthorize first: install() holds the peers lock through the
+        // installation, so a handshake finishing concurrently either sees
         // the peer gone or installs before the sweep below removes it.
         self.take_peer_locked(&mut self.peers.write().expect("peers lock"), peer_key);
         self.forget_peers(std::slice::from_ref(peer_key));
@@ -567,12 +586,13 @@ impl Handler {
         }
     }
 
-    /// Call `hook` whenever a peer's timers change, for as long as it is
-    /// alive, with an instant no later than the peer's next timer. It runs
+    /// Call `hook` whenever a peer's next timer moves earlier, for as long
+    /// as it is alive, with the peer's new deadline. It runs
     /// with none of the handler's locks held.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn watch_timers(&self, hook: &Arc<TimersChangedFn>) {
         let mut hooks = self.timer_hooks.lock().expect("hooks lock");
+        let hooks = Arc::make_mut(&mut hooks);
         hooks.retain(|w| w.strong_count() > 0);
         if !hooks
             .iter()
@@ -632,12 +652,7 @@ impl Handler {
         let Some(p) = peers.get(peer_key) else {
             return false;
         };
-        if let Some(exp) = p.expires_at
-            && Instant::now() > exp
-        {
-            return false;
-        }
-        true
+        p.authorized(Instant::now())
     }
 
     /// Set an expiry time on an existing peer. No effect if the peer is unknown.
@@ -660,9 +675,23 @@ impl Handler {
     /// [`remove_peer`](Self::remove_peer).
     pub fn set_peer_expiry(&self, peer_key: &NoisePublicKey, at: Instant) {
         let mut peers = self.peers.write().expect("peers lock");
-        if let Some(p) = peers.get_mut(peer_key) {
-            p.expires_at = Some(at);
+        let due = peers
+            .get_mut(peer_key)
+            .and_then(|p| self.update_expiry(p, Some(at)));
+        drop(peers);
+        self.notify_timer(due);
+    }
+
+    /// A lapsed peer cannot start a handshake for persistent keepalive.
+    /// Reauthorizing it can therefore bring a deadline forward.
+    fn update_expiry(&self, p: &mut PeerEntry, at: Option<Instant>) -> Option<Instant> {
+        if p.expires_at == at {
+            return None;
         }
+        p.expires_at = at;
+        let mut t = p.timers.lock().expect("timers lock");
+        let old = t.scheduled;
+        self.reschedule(p, &mut t, old)
     }
 
     /// List authorized peer keys.
@@ -863,18 +892,21 @@ impl Handler {
     /// [`encrypt`](Self::encrypt) refuses it. The same goes for every
     /// keypair of a peer past its [expiry](Self::set_peer_expiry).
     pub fn has_session(&self, peer_key: &NoisePublicKey) -> bool {
-        self.is_authorized_peer(peer_key)
-            && self
-                .sessions
-                .read()
-                .expect("sessions lock")
-                .get(peer_key)
-                .and_then(|s| s.keypair_current.as_ref())
-                .is_some_and(|kp| {
-                    kp.created.elapsed() <= REJECT_AFTER_TIME
-                        && kp.send_counter.load(std::sync::atomic::Ordering::Relaxed)
-                            < crate::wg::constants::REJECT_AFTER_MESSAGES
-                })
+        self.is_authorized_peer(peer_key) && self.can_send(peer_key)
+    }
+
+    /// Whether there is a usable keypair, independent of authorization.
+    fn can_send(&self, peer_key: &NoisePublicKey) -> bool {
+        self.sessions
+            .read()
+            .expect("sessions lock")
+            .get(peer_key)
+            .and_then(|s| s.keypair_current.as_ref())
+            .is_some_and(|kp| {
+                kp.created.elapsed() <= REJECT_AFTER_TIME
+                    && kp.send_counter.load(std::sync::atomic::Ordering::Relaxed)
+                        < crate::wg::constants::REJECT_AFTER_MESSAGES
+            })
     }
 
     /// Keep sending keepalives to `peer_key` whenever nothing else has gone
@@ -900,7 +932,16 @@ impl Handler {
     }
 
     pub(crate) fn poll_timers_at(&self, now: Instant) -> Vec<TimerAction> {
-        let peers: Vec<NoisePublicKey> = self.peers().into_iter().collect();
+        // Keep due entries indexed until the peer's timers are locked and
+        // advanced. A concurrent reader must still see an imminent deadline.
+        let peers: Vec<_> = self
+            .timers
+            .lock()
+            .expect("timer index")
+            .iter()
+            .take_while(|(d, _)| *d <= now)
+            .map(|(_, key)| NoisePublicKey(*key))
+            .collect();
         let mut out = Vec::new();
         for peer in peers {
             // Claim the initiation under the timers lock, where it is
@@ -909,6 +950,11 @@ impl Handler {
             // inline one from a send) would otherwise send a second, which
             // supersedes the first (whitepaper §6.1).
             let Some((due, keepalive)) = self.with_timers(&peer, |t| {
+                // The snapshot may predate a cancellation, another poll,
+                // or removal followed by a new authorization for this key.
+                if t.scheduled.is_none_or(|d| d > now) {
+                    return (Some(false), false);
+                }
                 let due = t.handshake_due(now);
                 if due == Some(true) {
                     t.initiation_sent(now);
@@ -964,57 +1010,30 @@ impl Handler {
     /// A driver can sleep until the earlier of this and its next I/O
     /// instead of polling, then call both `poll_timers` and `maintenance`.
     /// The deadline is never later than the timer it stands for. It may be
-    /// a little earlier (maintenance drops a keypair the moment after
-    /// `REJECT_AFTER_TIME`, not at it), and then those calls do nothing and
-    /// the next deadline is a moment later.
+    /// earlier (an authorization can lapse before its keepalive), and
+    /// then those calls do nothing and the next deadline moves on.
     ///
     /// Only calls into the handler move it earlier: sending data (which
     /// starts the timer for a reply) and receiving it (which starts the one
     /// for a keepalive confirming it), through [`encrypt`](Self::encrypt)
     /// and [`process_packet`](Self::process_packet), and
     /// [`initiate_handshake`](Self::initiate_handshake) and
-    /// [`set_persistent_keepalive`](Self::set_persistent_keepalive). A
+    /// [`set_persistent_keepalive`](Self::set_persistent_keepalive), or
+    /// changing a peer's authorization or expiry. A
     /// driver making those calls on its own thread recomputes the deadline
     /// after each; one making them elsewhere has to wake the sleeper, as
     /// `Server` does.
     pub fn next_timer_deadline(&self) -> Option<Instant> {
-        let now = Instant::now();
-        earliest(self.timers_deadline_at(now), self.maintenance_deadline())
+        earliest(self.timers_deadline(), self.maintenance_deadline())
     }
 
-    /// When [`poll_timers_at`](Self::poll_timers_at) next acts: sends,
-    /// reports a failure or changes some timer's state. Exactly the
-    /// conditions it acts under: a deadline it would leave in place would
-    /// have its driver spin.
-    pub(crate) fn timers_deadline_at(&self, now: Instant) -> Option<Instant> {
-        let mut next = None;
-        for peer in self.peers() {
-            let Some((handshake, confirm, persistent, want_handshake)) =
-                self.peek_timers(&peer, |t| {
-                    (
-                        t.handshake_deadline(now),
-                        t.confirm_deadline(),
-                        t.persistent_deadline(now),
-                        t.want_handshake,
-                    )
-                })
-            else {
-                continue;
-            };
-            next = earliest(next, earliest(handshake, confirm));
-            // A keepalive due with no session to send it on only clears the
-            // passive one and asks for a handshake, if the peer is still
-            // authorized. Persistent keepalive stays due until a packet goes
-            // out, and does nothing more meanwhile once both are done.
-            if persistent.is_some()
-                && (confirm.is_some()
-                    || self.has_session(&peer)
-                    || (!want_handshake && self.is_authorized_peer(&peer)))
-            {
-                next = earliest(next, persistent);
-            }
-        }
-        next
+    /// When [`poll_timers`](Self::poll_timers) next has work to do.
+    pub(crate) fn timers_deadline(&self) -> Option<Instant> {
+        self.timers
+            .lock()
+            .expect("timer index")
+            .first()
+            .map(|(d, _)| *d)
     }
 
     /// When [`maintenance`](Self::maintenance) next drops something. It
@@ -1053,45 +1072,58 @@ impl Handler {
         peer_key: &NoisePublicKey,
         f: impl FnOnce(&mut PeerTimers) -> R,
     ) -> Option<R> {
-        let watched = self.has_timer_hooks.load(Ordering::Acquire);
         let (r, due) = {
             let peers = self.peers.read().expect("peers lock");
             let p = peers.get(peer_key)?;
             let mut t = p.timers.lock().expect("timers lock");
+            let old = t.scheduled;
             let r = f(&mut t);
-            (
-                r,
-                if watched {
-                    t.earliest(Instant::now())
-                } else {
-                    None
-                },
-            )
+            (r, self.reschedule(p, &mut t, old))
         };
-        // Outside the locks, as the removal hooks are called.
-        if let Some(due) = due {
-            let hooks: Vec<Arc<TimersChangedFn>> = {
-                let g = self.timer_hooks.lock().expect("hooks lock");
-                g.iter().filter_map(Weak::upgrade).collect()
-            };
-            for hook in hooks {
-                hook(due);
-            }
-        }
+        self.notify_timer(due);
         Some(r)
     }
 
-    /// [`with_timers`](Self::with_timers) for a look that changes nothing,
-    /// and so tells nobody.
-    fn peek_timers<R>(
+    /// Called with peers and this peer's timers locked. Return a deadline
+    /// to announce to sleepers only if their previous wakeup may be late.
+    fn reschedule(
         &self,
-        peer_key: &NoisePublicKey,
-        f: impl FnOnce(&PeerTimers) -> R,
-    ) -> Option<R> {
-        let peers = self.peers.read().expect("peers lock");
-        let p = peers.get(peer_key)?;
-        let t = p.timers.lock().expect("timers lock");
-        Some(f(&t))
+        p: &PeerEntry,
+        t: &mut PeerTimers,
+        old: Option<Instant>,
+    ) -> Option<Instant> {
+        let now = Instant::now();
+        // An immediate request stays due even if packets continue to
+        // arrive between a poll reading the clock and locking the timers.
+        let immediate = old.map_or(now, |d| d.min(now));
+        let new = t.deadline(immediate, p.authorized(now), || {
+            self.can_send(&p.public_key)
+        });
+        t.scheduled = new;
+        if old == new {
+            return None;
+        }
+        let mut timers = self.timers.lock().expect("timer index");
+        if let Some(d) = old {
+            timers.remove(&(d, p.public_key.0));
+        }
+        if let Some(d) = new {
+            timers.insert((d, p.public_key.0));
+        }
+        new.filter(|d| old.is_none_or(|o| *d < o))
+    }
+
+    /// Outside the locks, as the removal hooks are called. Registering
+    /// hooks is rare, so share the snapshot across timer changes.
+    fn notify_timer(&self, due: Option<Instant>) {
+        if let Some(due) = due
+            && self.has_timer_hooks.load(Ordering::Acquire)
+        {
+            let hooks = self.timer_hooks.lock().expect("hooks lock").clone();
+            for hook in hooks.iter().filter_map(Weak::upgrade) {
+                hook(due);
+            }
+        }
     }
 
     /// Run periodic cleanup: drop peers taken with
@@ -1319,13 +1351,17 @@ impl Handler {
         kp: Arc<Keypair>,
         place: impl FnOnce(&mut Session, Arc<Keypair>) -> Vec<Arc<Keypair>>,
     ) -> Result<()> {
+        // The timer path can look for a usable session under the peers
+        // lock, so acquire peers first. Keep authorization locked through
+        // installation: concurrent removal must either run afterwards and
+        // sweep the session, or finish before we check authorization.
+        let peers = self.peers.read().expect("peers lock");
         let mut sess = self.sessions.write().expect("sessions lock");
         let mut kps = self.keypairs.write().expect("keypairs lock");
-        // Checked here, under the sessions lock, and not only by the caller:
-        // remove_peer deauthorizes and then sweeps under this lock, so a
-        // handshake that finishes while the peer is being removed cannot
-        // slip a session in after the sweep.
-        if !self.is_authorized_peer(&peer_key) {
+        if !peers
+            .get(&peer_key)
+            .is_some_and(|p| p.authorized(Instant::now()))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "peer not authorized",
@@ -1619,7 +1655,7 @@ impl Handler {
     /// accepted-unknown peer expired longest makes room for it, and without
     /// one it is refused.
     pub(crate) fn add_unknown_peer(&self, peer_key: NoisePublicKey) -> Result<()> {
-        let evicted = {
+        let (evicted, due) = {
             let mut peers = self.peers.write().expect("peers lock");
             let mut evicted = None;
             if !peers.contains_key(&peer_key) && peers.len() >= self.unknown_peer_limit {
@@ -1637,9 +1673,10 @@ impl Handler {
                 self.take_peer_locked(&mut peers, &victim);
                 evicted = Some(victim);
             }
-            self.add_peer_locked(&mut peers, peer_key, true);
-            evicted
+            let due = self.add_peer_locked(&mut peers, peer_key, true);
+            (evicted, due)
         };
+        self.notify_timer(due);
         if let Some(victim) = evicted {
             self.forget_peers(&[victim]);
         }
@@ -2457,13 +2494,13 @@ mod tests {
     }
 
     /// Drive the timers of `h` for `secs` seconds from `t0` the way a
-    /// driver sleeping until `timers_deadline_at` does, and check at each
+    /// driver sleeping until `timers_deadline` does, and check at each
     /// deadline that nothing would have acted a moment sooner. Returns
     /// when each action came, by kind.
     fn drive_by_deadline(h: &Handler, t0: Instant, secs: u64) -> Vec<(Duration, &'static str)> {
         let end = t0 + Duration::from_secs(secs);
         let (mut now, mut out, mut idle) = (t0, Vec::new(), 0);
-        while let Some(d) = h.timers_deadline_at(now) {
+        while let Some(d) = h.timers_deadline() {
             let d = d.max(now);
             if d > end {
                 break;
@@ -2474,7 +2511,7 @@ mod tests {
                 && early >= now
             {
                 assert!(h.poll_timers_at(early).is_empty(), "late at {:?}", d - t0);
-                assert_eq!(h.timers_deadline_at(early), Some(d));
+                assert_eq!(h.timers_deadline(), Some(d));
             }
             let acts = h.poll_timers_at(d);
             // Nor spinning: a poll at the deadline acts, or at worst only
@@ -2509,6 +2546,58 @@ mod tests {
         assert_eq!(a.next_timer_deadline(), None);
     }
 
+    #[test]
+    fn equal_deadlines_move_and_cancel_independently() {
+        use crate::wg::timers::KEEPALIVE_TIMEOUT;
+        let h = Handler::new(Config::default()).unwrap();
+        let a = NoisePublicKey([1; 32]);
+        let b = NoisePublicKey([2; 32]);
+        let now = Instant::now();
+        for peer in [a, b] {
+            h.add_peer(peer);
+            h.with_timers(&peer, |t| t.packet_received(now, true));
+        }
+        let due = now + KEEPALIVE_TIMEOUT;
+        assert_eq!(h.timers_deadline(), Some(due));
+        for i in 1..=100 {
+            h.with_timers(&a, |t| {
+                t.keepalive_due_since = Some(now + Duration::from_secs(i));
+            });
+            assert_eq!(h.timers.lock().unwrap().len(), 2);
+            assert_eq!(h.timers_deadline(), Some(due));
+        }
+        h.with_timers(&b, |t| t.packet_sent(now, false));
+        assert_eq!(h.timers_deadline(), Some(due + Duration::from_secs(100)));
+        h.remove_peer(&a);
+        h.add_peer(a);
+        assert_eq!(h.timers_deadline(), None);
+        assert!(h.poll_timers_at(due + Duration::from_secs(101)).is_empty());
+        assert_eq!(h.timers_deadline(), None);
+    }
+
+    #[test]
+    fn renewal_rearms_persistent_keepalive_outside_the_peer_lock() {
+        let (a, b) = pair();
+        let peer = b.public_key();
+        let past = Instant::now() - Duration::from_secs(1);
+        a.set_peer_expiry(&peer, past);
+        a.set_persistent_keepalive(&peer, Some(Duration::from_secs(25)));
+        assert_eq!(a.timers_deadline(), None);
+        let handler = a.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let flag = fired.clone();
+        let hook: Arc<TimersChangedFn> = Arc::new(move |due| {
+            assert_eq!(handler.timers_deadline(), Some(due));
+            assert!(handler.is_authorized_peer(&peer));
+            handler.set_persistent_keepalive(&peer, None);
+            flag.store(true, Ordering::Release);
+        });
+        a.watch_timers(&hook);
+        a.add_peer(peer);
+        assert!(fired.load(Ordering::Acquire));
+        assert_eq!(a.timers_deadline(), None);
+    }
+
     /// After a handshake with persistent keepalive on, the next deadline
     /// is an interval after the last packet sent, and a poll there sends
     /// the keepalive.
@@ -2540,7 +2629,7 @@ mod tests {
         let before = Instant::now();
         handshake(&a, &b);
         let after = Instant::now();
-        assert_eq!(a.timers_deadline_at(Instant::now()), None);
+        assert_eq!(a.timers_deadline(), None);
         let d = a.next_timer_deadline().unwrap();
         assert!(
             d > before + REJECT_AFTER_TIME

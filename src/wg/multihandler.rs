@@ -305,10 +305,9 @@ impl MultiHandler {
     /// When [`poll_timers`](Self::poll_timers) alone next acts.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     pub(crate) fn timers_deadline(&self) -> Option<crate::time::Instant> {
-        let now = crate::time::Instant::now();
         self.handlers()
             .iter()
-            .map(|h| h.timers_deadline_at(now))
+            .map(|h| h.timers_deadline())
             .fold(None, crate::wg::timers::earliest)
     }
 
