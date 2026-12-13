@@ -106,3 +106,28 @@ the tunnel. Keep the device's ordinary network routes unchanged.
    receives no new packets and that the app's descriptor count returns to
    baseline. Record the OS version, device, ownership model and result for
    each step. Never reuse a transferred descriptor number after closing it.
+
+## Windows adapters
+
+Use an elevated PowerShell session on an isolated Windows worker. For
+Wintun, provide the DLL matching the test executable's architecture in
+its application directory or System32. The test opens, closes and reopens
+an adapter named for the test process.
+
+```powershell
+cargo test --features tuntap --lib wintun_lifecycle -- --ignored
+```
+
+For TAP-Windows6, install a dedicated test adapter and identify its GUID.
+The test brings the link up and requires exclusive access.
+
+```powershell
+Get-NetAdapter | Select-Object Name, InterfaceGuid
+$env:PKTKIT_TAP_GUID = "<test adapter GUID>"
+cargo test --features tuntap --lib tap_windows6_lifecycle -- --ignored
+```
+
+Verify that the Wintun test leaves no newly created adapter behind and
+that TAP-Windows6 is available for reuse. The normal Windows test suite
+also checks cancellation and bidirectional I/O using a named pipe without
+requiring either driver.

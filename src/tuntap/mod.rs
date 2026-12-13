@@ -10,8 +10,8 @@
 //! DHCP) are not lost; meanwhile the kernel queues, and drops once its queue
 //! is full.
 //!
-//! `close` — or dropping the device — closes the fd and stops the reader, so
-//! a non-persistent interface disappears and its name can be opened again.
+//! Closing or dropping the device releases the OS handle and stops the reader.
+//! Non-persistent interfaces disappear when their final handle closes.
 //!
 //! A [`Tap`] is two stations on one wire: the kernel interface, and the
 //! holder of the fd. `hw_addr` is the latter's, a locally administered MAC of
@@ -30,11 +30,31 @@
 //!   (the OS has no kernel TAP driver); [`Tap::open`] returns
 //!   `ErrorKind::Unsupported`. An iOS app may not create a utun itself, so
 //!   there [`Tun::open`] returns `ErrorKind::Unsupported` too and
-//!   `Tun::from_fd` is the way in. The Darwin path is compiled and type-checked against the
-//!   Apple targets but cannot be exercised in the Linux CI sandbox; runtime
-//!   paths are marked `// TODO(tuntap): needs macOS`.
+//!   `Tun::from_fd` is the way in. The ignored `tuntap_device` integration
+//!   test exercises a live macOS interface on a privileged worker.
+//! - **Windows** uses Wintun for IP and an existing TAP-Windows6 adapter
+//!   for Ethernet. See the Windows implementations of [`Tun::open`] and
+//!   [`Tap::open`] for driver requirements.
 //! - **Everywhere else**: the types compile but [`Tun::open`] and [`Tap::open`]
 //!   return `ErrorKind::Unsupported`.
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "windows"
+))]
+mod handler;
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{Tun, TuntapConfig};
+#[cfg(target_os = "windows")]
+mod windows_tap;
+#[cfg(target_os = "windows")]
+pub use windows_tap::Tap;
 
 #[cfg(any(
     target_os = "linux",
@@ -61,14 +81,16 @@ pub use darwin::{Tap, Tun, TuntapConfig};
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "windows"
 )))]
 mod unsupported;
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "windows"
 )))]
 pub use unsupported::{Tap, Tun, TuntapConfig};
 
@@ -79,7 +101,7 @@ setters! {
 }
 
 impl TuntapConfig {
-    /// Ask for the device `name`. Empty lets the kernel pick one. For
+    /// Ask for the device `name`. On Linux, empty lets the kernel pick one. For
     /// `Tun::from_fd`, the name to report if the fd cannot say its own.
     pub fn new(name: impl Into<String>) -> TuntapConfig {
         TuntapConfig::default().name(name)
