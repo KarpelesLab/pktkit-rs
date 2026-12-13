@@ -897,6 +897,14 @@ impl L3Device for ImpairL3 {
         self.inner.addr()
     }
 
+    fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+        self.inner.for_each_addr(f);
+    }
+
+    fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+        self.inner.for_each_route(f);
+    }
+
     fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
         self.inner.set_addr(prefix)
     }

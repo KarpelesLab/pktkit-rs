@@ -81,7 +81,8 @@ impl IpPrefix {
         matches!(self.addr, IpAddr::V6(_))
     }
 
-    /// True if this prefix has zero bits set on the address (an empty/unspecified).
+    /// False only for `0.0.0.0/0` and `::/0`, used as unconfigured addresses.
+    /// Both are still valid catch-all routes for [`contains`](Self::contains).
     pub fn is_valid(self) -> bool {
         match self.addr {
             IpAddr::V4(a) => a != Ipv4Addr::UNSPECIFIED || self.bits != 0,

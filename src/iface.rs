@@ -67,8 +67,32 @@ pub trait L3Device: Send + Sync {
     /// Transmit a packet on the device.
     fn send(&self, packet: &Packet) -> Result<()>;
 
-    /// The device's current address and the prefix of its network.
+    /// The device's primary address and the prefix of its network.
     fn addr(&self) -> IpPrefix;
+
+    /// Visit each local address and its network, for example the IPv4 and
+    /// IPv6 addresses of a dual-stack host. By default this visits
+    /// [`addr`](Self::addr) unless it is an unspecified /0.
+    fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+        let prefix = self.addr();
+        if prefix.is_valid() {
+            f(prefix);
+        }
+    }
+
+    /// Visit all prefixes reachable through this device, including its
+    /// [local addresses](Self::for_each_addr). Override this to advertise
+    /// additional networks to [`L3Hub`](crate::L3Hub). An explicitly visited
+    /// /0 is a route for its entire address family.
+    fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+        self.for_each_addr(f);
+    }
+
+    // Preserve identity when L3Hub::connect wraps an already-shared device.
+    #[doc(hidden)]
+    fn device_identity(&self) -> *const () {
+        std::ptr::from_ref(self).cast()
+    }
 
     /// Change the device's address, as a DHCP client or other dynamic
     /// configuration does.
@@ -83,8 +107,7 @@ pub trait L3Device: Send + Sync {
     }
 }
 
-// Blanket impls so callers can store devices as `Arc<dyn L2Device>` or
-// `Box<dyn L2Device>` without rewriting the trait surface.
+// Blanket impls so callers can share devices through Arc.
 
 impl<T: L2Device + ?Sized> L2Device for Arc<T> {
     #[inline]
@@ -125,6 +148,18 @@ impl<T: L3Device + ?Sized> L3Device for Arc<T> {
     #[inline]
     fn addr(&self) -> IpPrefix {
         (**self).addr()
+    }
+    #[inline]
+    fn for_each_addr(&self, f: &mut dyn FnMut(IpPrefix)) {
+        (**self).for_each_addr(f)
+    }
+    #[inline]
+    fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+        (**self).for_each_route(f)
+    }
+    #[inline]
+    fn device_identity(&self) -> *const () {
+        (**self).device_identity()
     }
     #[inline]
     fn set_addr(&self, p: IpPrefix) -> Result<()> {
