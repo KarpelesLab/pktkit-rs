@@ -6,6 +6,28 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+### Added
+
+- Custom L3 devices can opt into indexed routing with `L3Device::route_changes`
+  and `RouteChanges`.
+- Native timing and allocation benchmarks cover routing, TCP checkpoints,
+  TCP and UDP traffic, idle timers, NAT forwarding and WireGuard transport.
+
+### Performance
+
+- Sum Internet checksums in wider words, and construct virtual UDP packets in
+  a single allocation.
+- Share L3 port tables, index local addresses and longest prefixes, and
+  reuse bounded per-thread storage for hop-limit updates.
+- Accelerate TCP checkpoint checksums and preallocate for buffered data
+  while retaining the version 1 image format.
+- Reduce TCP copies and allocations for payloads, IP framing, ECN and
+  timestamps. Reuse bounded receive buffers and extend adjacent
+  out-of-order ranges without temporary vectors.
+- Index TCP and WireGuard deadlines, including connection restoration,
+  peer changes and session expiry. Batch SLIRP bridge cleanup separately
+  from packet timers.
+
 ## [0.1.13](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.12...v0.1.13) - 2026-12-13
 
 ### Added

@@ -455,6 +455,20 @@ fn forward(pkt: &mut Packet, mtu: usize, me: std::net::IpAddr) -> Vec<Vec<u8>> {
 }
 ```
 
+### Routing with many devices
+
+`L3Hub` shares a snapshot of the attached ports and lazily indexes local
+addresses and reachable prefixes. Small hubs use a direct scan. Custom
+`L3Device` implementations keep live route lookups by default and can
+share a hub with indexed devices.
+
+To opt in, store a `RouteChanges::default()` on the device and return a
+reference to it from `L3Device::route_changes`. Call `changed()` after
+updating addresses or routes, before releasing the write lock. Include
+changes made through other handles, DHCP updates and any secondary routes.
+The hub rebuilds its index on demand. If a device cannot signal every
+change, keep the default implementation.
+
 ### Seeing what happened
 
 Devices and hubs keep counters, and any device can be wrapped in a tap that
