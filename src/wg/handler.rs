@@ -22,7 +22,7 @@ use crate::wg::constants::{
 use crate::wg::crypto::x25519_public;
 use crate::wg::handshake::Handshake;
 use crate::wg::replay::SlidingWindow;
-use crate::wg::timers::{PeerTimers, TimerAction, earliest};
+use crate::wg::timers::{KEEPALIVE_TIMEOUT, PeerTimers, REKEY_TIMEOUT, TimerAction, earliest};
 use crate::wg::transport::EncryptError;
 
 /// How long a peer taken from `on_unknown_peer` stays in the table past its
@@ -254,6 +254,18 @@ struct PeerCounters {
     tx_bytes: AtomicU64,
     rx_packets: AtomicU64,
     tx_packets: AtomicU64,
+}
+
+impl PeerCounters {
+    fn count_rx(&self, bytes: usize) {
+        self.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn count_tx(&self, bytes: usize) {
+        self.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.tx_packets.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// The key breaks ties when many peers share a deadline. There is at
@@ -729,7 +741,7 @@ impl Handler {
         let Some(p) = peers.get(peer_key) else {
             return false;
         };
-        p.authorized(Instant::now())
+        p.expires_at.is_none_or(|expiry| Instant::now() <= expiry)
     }
 
     /// Set an expiry time on an existing peer. No effect if the peer is unknown.
@@ -779,7 +791,7 @@ impl Handler {
         }
         let mut t = p.timers.lock().expect("timers lock");
         let old = t.scheduled;
-        self.reschedule(p, &mut t, old)
+        self.reschedule(p, &mut t, old, Instant::now())
     }
 
     /// List authorized peer keys.
@@ -814,20 +826,14 @@ impl Handler {
     /// Count an authenticated message of `bytes` bytes from `peer_key`.
     pub(crate) fn count_rx(&self, peer_key: &NoisePublicKey, bytes: usize) {
         if let Some(p) = self.peers.read().expect("peers lock").get(peer_key) {
-            p.counters
-                .rx_bytes
-                .fetch_add(bytes as u64, Ordering::Relaxed);
-            p.counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+            p.counters.count_rx(bytes);
         }
     }
 
     /// Count a message of `bytes` bytes built for `peer_key`.
     pub(crate) fn count_tx(&self, peer_key: &NoisePublicKey, bytes: usize) {
         if let Some(p) = self.peers.read().expect("peers lock").get(peer_key) {
-            p.counters
-                .tx_bytes
-                .fetch_add(bytes as u64, Ordering::Relaxed);
-            p.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+            p.counters.count_tx(bytes);
         }
     }
 
@@ -1156,13 +1162,23 @@ impl Handler {
         peer_key: &NoisePublicKey,
         f: impl FnOnce(&mut PeerTimers) -> R,
     ) -> Option<R> {
+        self.with_peer_timers(peer_key, |_, t, _| f(t))
+    }
+
+    /// Reuse the peer lookup and clock reading for transport accounting.
+    fn with_peer_timers<R>(
+        &self,
+        peer_key: &NoisePublicKey,
+        f: impl FnOnce(&PeerCounters, &mut PeerTimers, Instant) -> R,
+    ) -> Option<R> {
         let (r, due) = {
             let peers = self.peers.read().expect("peers lock");
             let p = peers.get(peer_key)?;
             let mut t = p.timers.lock().expect("timers lock");
             let old = t.scheduled;
-            let r = f(&mut t);
-            (r, self.reschedule(p, &mut t, old))
+            let now = Instant::now();
+            let r = f(&p.counters, &mut t, now);
+            (r, self.reschedule(p, &mut t, old, now))
         };
         self.notify_timer(due);
         Some(r)
@@ -1175,8 +1191,8 @@ impl Handler {
         p: &PeerEntry,
         t: &mut PeerTimers,
         old: Option<Instant>,
+        now: Instant,
     ) -> Option<Instant> {
-        let now = Instant::now();
         // An immediate request stays due even if packets continue to
         // arrive between a poll reading the clock and locking the timers.
         let immediate = old.map_or(now, |d| d.min(now));
@@ -1540,41 +1556,60 @@ impl Handler {
         })
     }
 
-    pub(crate) fn is_current_keypair(&self, kp: &Arc<Keypair>) -> bool {
-        self.sessions
-            .read()
-            .expect("sessions lock")
-            .get(&kp.peer_key)
-            .and_then(|s| s.keypair_current.as_ref())
-            .is_some_and(|c| Arc::ptr_eq(c, kp))
+    /// Record an authenticated transport packet. As with installation,
+    /// take the session lock under the peer lock, once for both promotion
+    /// and activity tracking.
+    pub(crate) fn received_with_keypair(&self, kp: &Arc<Keypair>, bytes: usize, data: bool) {
+        self.with_peer_timers(&kp.peer_key, |counters, t, now| {
+            counters.count_rx(bytes);
+            let mut sess = self.sessions.write().expect("sessions lock");
+            let Some(s) = sess.get_mut(&kp.peer_key) else {
+                return;
+            };
+            s.last_received = s.last_received.max(now);
+            if s.keypair_next.as_ref().is_some_and(|n| Arc::ptr_eq(n, kp)) {
+                // Only an authenticated packet proves that the initiator
+                // got our response. Promote its key and end any concurrent
+                // attempt of our own so it stops retrying.
+                let next = s.keypair_next.take();
+                let old_prev = std::mem::replace(&mut s.keypair_prev, s.keypair_current.take());
+                s.keypair_current = next;
+                if let Some(old) = old_prev {
+                    self.keypairs
+                        .write()
+                        .expect("keypairs lock")
+                        .remove(&old.local_index);
+                }
+                s.schedule_cleanup(&mut self.session_ages.lock().expect("session ages"));
+                t.handshake_complete();
+            }
+            t.packet_received(now, data);
+            // Whitepaper §6.2: an initiator with a one-way flow needs a
+            // rekey before expiry even if it only receives.
+            if kp.is_initiator
+                && now.duration_since(kp.created)
+                    >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
+                && s.keypair_current
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, kp))
+            {
+                t.want_handshake = true;
+            }
+        });
     }
 
-    /// A transport packet authenticated under `kp`. If that is the session's
-    /// unconfirmed next keypair, the initiator has it: make it current.
-    pub(crate) fn received_with_keypair(&self, kp: &Arc<Keypair>) {
-        let mut sess = self.sessions.write().expect("sessions lock");
-        let Some(s) = sess.get_mut(&kp.peer_key) else {
-            return;
-        };
-        if !s.keypair_next.as_ref().is_some_and(|n| Arc::ptr_eq(n, kp)) {
-            return;
-        }
-        let next = s.keypair_next.take();
-        let old_prev = std::mem::replace(&mut s.keypair_prev, s.keypair_current.take());
-        s.keypair_current = next;
-        if let Some(old) = old_prev {
-            self.keypairs
-                .write()
-                .expect("keypairs lock")
-                .remove(&old.local_index);
-        }
-        s.schedule_cleanup(&mut self.session_ages.lock().expect("session ages"));
-        drop(sess);
-        // The handshake is complete from our side too, as in the reference
-        // (wg_timers_handshake_complete). An attempt of our own still under
-        // way, after both ends initiated at once, would otherwise keep
-        // retrying for REKEY_ATTEMPT_TIME, replacing this keypair each time.
-        self.with_timers(&kp.peer_key, |t| t.handshake_complete());
+    pub(crate) fn transport_sent(
+        &self,
+        peer: &NoisePublicKey,
+        bytes: usize,
+        data: bool,
+        rekey: bool,
+    ) {
+        self.with_peer_timers(peer, |counters, t, now| {
+            counters.count_tx(bytes);
+            t.packet_sent(now, data);
+            t.want_handshake |= rekey;
+        });
     }
 
     /// Snapshot of `(last_received, last_sent)` for `peer_key`.
@@ -1586,43 +1621,17 @@ impl Handler {
             .map(|s| (s.last_received, s.last_sent))
     }
 
-    pub(crate) fn touch_session_received(&self, peer_key: &NoisePublicKey) {
-        if let Some(s) = self
-            .sessions
-            .write()
-            .expect("sessions lock")
-            .get_mut(peer_key)
-        {
-            s.last_received = Instant::now();
-        }
-    }
-
-    pub(crate) fn touch_session_sent(&self, peer_key: &NoisePublicKey) {
-        if let Some(s) = self
-            .sessions
-            .write()
-            .expect("sessions lock")
-            .get_mut(peer_key)
-        {
-            s.last_sent = Instant::now();
-        }
-    }
-
-    /// Return the current keypair and its age. Updates `last_sent` as a
-    /// side effect. The `Arc` keeps the keypair alive for the caller without
-    /// holding the sessions lock, and releases it when dropped.
+    /// Return the current keypair and its age, recording the send under
+    /// the same lock. The Arc keeps the keypair alive during encryption.
     pub(crate) fn with_current_keypair(
         &self,
         peer_key: &NoisePublicKey,
     ) -> Option<(Arc<Keypair>, Duration)> {
-        let kp = {
-            let s = self.sessions.read().expect("sessions lock");
-            s.get(peer_key)
-                .and_then(|s| s.keypair_current.as_ref().cloned())?
-        };
-        self.touch_session_sent(peer_key);
-        let age = Instant::now().duration_since(kp.created);
-        Some((kp, age))
+        let mut sessions = self.sessions.write().expect("sessions lock");
+        let s = sessions.get_mut(peer_key)?;
+        let kp = s.keypair_current.as_ref()?;
+        s.last_sent = Instant::now();
+        Some((kp.clone(), s.last_sent.duration_since(kp.created)))
     }
 
     /// Count one incoming initiation and say whether we are under load, the
@@ -2192,6 +2201,30 @@ mod tests {
         assert!(timer_actions(&b).is_empty());
         rewind(&b, &a.public_key(), crate::wg::timers::KEEPALIVE_TIMEOUT);
         assert_eq!(timer_actions(&b), ["keepalive"]);
+    }
+
+    #[test]
+    fn receipt_is_published_before_the_confirmation_timer_wakes() {
+        let (a, b) = pair();
+        handshake(&a, &b);
+        let peer = a.public_key();
+        let before = b.get_peer_info(&peer).unwrap().rx_packets;
+        let handler = b.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hook: Arc<TimersChangedFn> = Arc::new(move |due| {
+            let (received, _) = handler.session_info(&peer).unwrap();
+            assert_eq!(due, received + KEEPALIVE_TIMEOUT);
+            assert_eq!(handler.get_peer_info(&peer).unwrap().rx_packets, before + 1);
+            tx.send(due).unwrap();
+        });
+        b.watch_timers(&hook);
+        let packet = a.encrypt(b"ping", &b.public_key()).unwrap();
+        b.process_packet(&packet, &loopback()).unwrap();
+        let due = rx.try_recv().unwrap();
+        assert!(b.process_packet(&packet, &loopback()).is_err());
+        assert_eq!(b.get_peer_info(&peer).unwrap().rx_packets, before + 1);
+        assert_eq!(b.timers_deadline(), Some(due));
+        assert!(rx.try_recv().is_err());
     }
 
     /// Whitepaper §6.1: at most one initiation per REKEY_TIMEOUT. The
@@ -2796,7 +2829,7 @@ mod tests {
                 replay_filter: SlidingWindow::new(),
             });
             a.install_responder_keypair(peer, kp.clone()).unwrap();
-            a.received_with_keypair(&kp);
+            a.received_with_keypair(&kp, 32, false);
         }
         assert!(!a.has_keypair_index(1));
         let last = base + Duration::from_secs(2) + REJECT_AFTER_TIME;

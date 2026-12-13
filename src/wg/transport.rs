@@ -15,7 +15,6 @@ use crate::wg::constants::{
 };
 use crate::wg::crypto::{aead_open, aead_seal_in_place};
 use crate::wg::handler::{Handler, PacketResult, PacketType};
-use crate::wg::timers::{KEEPALIVE_TIMEOUT, REKEY_TIMEOUT};
 
 /// Total wire size of an encrypted WireGuard packet for the given plaintext
 /// length: 16-byte header + plaintext + 16-byte tag.
@@ -83,29 +82,8 @@ pub(crate) fn process_data_packet(h: &Handler, data: &[u8]) -> Result<PacketResu
         return Err(replay());
     }
     // Only now, authenticated and not a replay, does it count.
-    h.count_rx(&kp.peer_key, data.len());
-    // The initiator sends with a keypair only once it has our response, so
-    // this is the confirmation a responder's next keypair waits for.
-    h.received_with_keypair(&kp);
-
+    h.received_with_keypair(&kp, data.len(), !plaintext.is_empty());
     let peer_key = kp.peer_key;
-    let age = Instant::now().duration_since(kp.created);
-    let is_current = h.is_current_keypair(&kp);
-    h.with_timers(&peer_key, |t| {
-        t.packet_received(Instant::now(), !plaintext.is_empty());
-        // Whitepaper §6.2: the initiator rekeys ahead of expiry even if it
-        // only receives, or a one-way flow would die at REJECT_AFTER_TIME.
-        if is_current
-            && kp.is_initiator
-            && age >= REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT
-        {
-            t.want_handshake = true;
-        }
-    });
-
-    // Update session last-received timestamp.
-    h.touch_session_received(&peer_key);
-
     let result_type = if plaintext.is_empty() {
         PacketType::Keepalive
     } else {
@@ -201,16 +179,12 @@ pub(crate) fn encrypt_into(
         &mut dst[MESSAGE_TRANSPORT_HEADER_SIZE..needed],
     );
 
-    h.count_tx(peer_key, needed);
+    // Whitepaper §6.2: only the initiator rekeys on age, so both ends do
+    // not start one at once. Either rekeys on the message count.
     let rekey = counter >= REKEY_AFTER_MESSAGES || kp_age >= REKEY_AFTER_TIME;
-    h.with_timers(peer_key, |t| {
-        t.packet_sent(Instant::now(), !data.is_empty());
-        // Whitepaper §6.2: only the initiator rekeys on age, so both ends do
-        // not start one at once; either rekeys on the message count.
-        if counter >= REKEY_AFTER_MESSAGES || (kp.is_initiator && kp_age >= REKEY_AFTER_TIME) {
-            t.want_handshake = true;
-        }
-    });
+    let request =
+        counter >= REKEY_AFTER_MESSAGES || (kp.is_initiator && kp_age >= REKEY_AFTER_TIME);
+    h.transport_sent(peer_key, needed, !data.is_empty(), request);
     Ok((needed, rekey))
 }
 
