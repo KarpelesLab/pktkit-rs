@@ -90,6 +90,7 @@ impl L2Device for PipeL2 {
 pub struct PipeL3 {
     handler: Mutex<Option<L3Handler>>,
     addr: Mutex<IpPrefix>,
+    routes: crate::RouteChanges,
     stats: DeviceStats,
 }
 
@@ -99,6 +100,7 @@ impl PipeL3 {
         PipeL3 {
             handler: Mutex::new(None),
             addr: Mutex::new(addr),
+            routes: crate::RouteChanges::default(),
             stats: DeviceStats::new(),
         }
     }
@@ -152,8 +154,16 @@ impl L3Device for PipeL3 {
         *self.addr.lock().expect("PipeL3 addr poisoned")
     }
 
+    fn route_changes(&self) -> Option<&crate::RouteChanges> {
+        Some(&self.routes)
+    }
+
     fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
-        *self.addr.lock().expect("PipeL3 addr poisoned") = prefix;
+        let mut addr = self.addr.lock().expect("PipeL3 addr poisoned");
+        if *addr != prefix {
+            *addr = prefix;
+            self.routes.changed();
+        }
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 use crate::{DeviceStats, DoneSignal, Frame, IpPrefix, MacAddr, Packet, Result};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// A frame handler: invoked synchronously by an [`L2Device`] when a frame is
 /// received. The `&Frame` borrow is valid only for the duration of the call;
@@ -55,6 +56,38 @@ pub trait L2Device: Send + Sync {
     }
 }
 
+/// Signals changes to a device's local addresses and advertised routes.
+///
+/// A device can let [routing hubs](crate::L3Hub) index its routes by storing
+/// one of these, returning it from [`L3Device::route_changes`] and calling
+/// [`changed`](Self::changed) whenever either list changes. No hub is kept
+/// alive and no callback runs on the thread that makes the change.
+#[derive(Default, Debug)]
+pub struct RouteChanges(Mutex<Vec<Weak<AtomicBool>>>);
+
+impl RouteChanges {
+    /// Invalidate all route indexes using this device. Call this after
+    /// updating the addresses or routes, before releasing their write lock.
+    /// The next lookup will read the new values.
+    pub fn changed(&self) {
+        for observer in self.0.lock().unwrap().drain(..) {
+            if let Some(stale) = observer.upgrade() {
+                stale.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn watch(&self, stale: &Arc<AtomicBool>) {
+        let mut observers = self.0.lock().unwrap();
+        // Old indexes can disappear without the device ever changing.
+        observers.retain(|w| w.strong_count() != 0);
+        let observer = Arc::downgrade(stale);
+        if !observers.iter().any(|w| w.ptr_eq(&observer)) {
+            observers.push(observer);
+        }
+    }
+}
+
 /// A Layer 3 (IP) network device.
 ///
 /// [`addr`](Self::addr) returns the device's current IP prefix;
@@ -86,6 +119,16 @@ pub trait L3Device: Send + Sync {
     /// /0 is a route for its entire address family.
     fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
         self.for_each_addr(f);
+    }
+
+    /// Optionally allow [`L3Hub`](crate::L3Hub) to cache this device's
+    /// addresses and routes. Return the same [`RouteChanges`] for the
+    /// lifetime of the device and signal every change to the results of
+    /// [`for_each_addr`](Self::for_each_addr) or
+    /// [`for_each_route`](Self::for_each_route), including changes made
+    /// outside [`set_addr`](Self::set_addr). The default keeps lookups live.
+    fn route_changes(&self) -> Option<&RouteChanges> {
+        None
     }
 
     // Preserve identity when L3Hub::connect wraps an already-shared device.
@@ -158,6 +201,10 @@ impl<T: L3Device + ?Sized> L3Device for Arc<T> {
         (**self).for_each_route(f)
     }
     #[inline]
+    fn route_changes(&self) -> Option<&RouteChanges> {
+        (**self).route_changes()
+    }
+    #[inline]
     fn device_identity(&self) -> *const () {
         (**self).device_identity()
     }
@@ -172,5 +219,27 @@ impl<T: L3Device + ?Sized> L3Device for Arc<T> {
     #[inline]
     fn stats(&self) -> Option<&DeviceStats> {
         (**self).stats()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_changes_notify_all_hubs_and_prune_obsolete_indexes() {
+        let routes = RouteChanges::default();
+        let held = Arc::new(AtomicBool::new(false));
+        for _ in 0..1000 {
+            routes.watch(&held);
+            routes.watch(&Arc::new(AtomicBool::new(false)));
+        }
+        let next = Arc::new(AtomicBool::new(false));
+        routes.watch(&next);
+        assert_eq!(routes.0.lock().unwrap().len(), 2);
+        routes.changed();
+        assert!(held.load(Ordering::Acquire));
+        assert!(next.load(Ordering::Acquire));
+        assert!(routes.0.lock().unwrap().is_empty());
     }
 }

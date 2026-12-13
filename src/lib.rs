@@ -91,7 +91,7 @@ pub use checksum::{
 pub use connect::{connect_l2, connect_l3};
 pub use ethertype::EtherType;
 pub use frame::{Frame, build_frame};
-pub use iface::{Handler, L2Device, L2Handler, L3Device, L3Handler};
+pub use iface::{Handler, L2Device, L2Handler, L3Device, L3Handler, RouteChanges};
 pub use ip::{IpPrefix, ParsePrefixError};
 pub use l2hub::{L2Hub, L2HubHandle, PortMode, VlanSet};
 pub use l3hub::{L3Hub, L3HubHandle};

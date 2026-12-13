@@ -1,6 +1,9 @@
+mod index;
+
 use crate::icmp::{self, RateLimiter};
 use crate::l2hub::DepthGuard;
 use crate::{Cleanup, HubCounters, HubStats, L3Device, L3Handler, Packet, Result};
+use index::{Index, PortTable};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -52,6 +55,11 @@ fn next_port_id() -> u64 {
 /// (no default route set), is dropped, and [`stats`](Self::stats) is where
 /// that shows up.
 ///
+/// Routing uses a shared snapshot of the attached ports. A device that
+/// supplies [`route_changes`](L3Device::route_changes) can have its local
+/// addresses and networks indexed. Other devices are queried on every
+/// lookup. Both participate in the same attachment order.
+///
 /// Broadcast and multicast are flooded to every port except the source.
 ///
 /// Like a router, the hub decrements the TTL / hop limit of every packet it
@@ -61,7 +69,7 @@ fn next_port_id() -> u64 {
 pub struct L3Hub {
     // Forwarding takes one reference and releases the lock before any
     // device callback. Copy only when a membership change races a reader.
-    ports: RwLock<Arc<Vec<Arc<Port>>>>,
+    ports: RwLock<Arc<PortTable>>,
     default_route: Mutex<Option<u64>>,
     stats: HubStats,
     icmp_source: Mutex<(Option<Ipv4Addr>, Option<Ipv6Addr>)>,
@@ -76,7 +84,7 @@ impl Default for L3Hub {
 
 impl core::fmt::Debug for L3Hub {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let n = self.ports.read().map(|p| p.len()).unwrap_or(0);
+        let n = self.ports.read().map(|p| p.list.len()).unwrap_or(0);
         f.debug_struct("L3Hub").field("ports", &n).finish()
     }
 }
@@ -85,7 +93,7 @@ impl L3Hub {
     /// Create an empty L3 routing hub.
     pub fn new() -> L3Hub {
         L3Hub {
-            ports: RwLock::new(Arc::new(Vec::new())),
+            ports: RwLock::default(),
             default_route: Mutex::new(None),
             stats: HubStats::new(),
             icmp_source: Mutex::new((None, None)),
@@ -114,7 +122,12 @@ impl L3Hub {
             id,
             strict_rpf: AtomicBool::new(false),
         });
-        Arc::make_mut(&mut self.ports.write().unwrap()).push(port);
+        {
+            let mut guard = self.ports.write().unwrap();
+            let ports = Arc::make_mut(&mut guard);
+            ports.index = None;
+            ports.list.push(port);
+        }
 
         let hub = Arc::downgrade(self);
         let h: L3Handler = Arc::new(move |p: &Packet| {
@@ -147,7 +160,7 @@ impl L3Hub {
     pub fn set_default_route(&self, dev: &Arc<dyn L3Device>) -> bool {
         let identity = dev.device_identity();
         let ports = self.ports.read().unwrap();
-        for p in ports.iter() {
+        for p in &ports.list {
             if p.dev.device_identity() == identity {
                 *self.default_route.lock().unwrap() = Some(p.id);
                 return true;
@@ -161,7 +174,7 @@ impl L3Hub {
     /// or belongs to another hub.
     pub fn set_default_route_port(&self, handle: &L3HubHandle) -> bool {
         let ports = self.ports.read().unwrap();
-        if !ports.iter().any(|p| p.id == handle.id) {
+        if ports.get(handle.id).is_none() {
             return false;
         }
         *self.default_route.lock().unwrap() = Some(handle.id);
@@ -199,8 +212,8 @@ impl L3Hub {
     /// A port that is not attached is left alone.
     pub fn set_strict_rpf(&self, handle: &L3HubHandle, on: bool) {
         let ports = self.ports.read().unwrap();
-        if let Some(p) = ports.iter().find(|p| p.id == handle.id) {
-            p.strict_rpf.store(on, Ordering::Relaxed);
+        if let Some(i) = ports.get(handle.id) {
+            ports.list[i].strict_rpf.store(on, Ordering::Relaxed);
         }
     }
 
@@ -216,6 +229,35 @@ impl L3Hub {
             IpAddr::V4(a) => src.0 = Some(a),
             IpAddr::V6(a) => src.1 = Some(a),
         }
+    }
+
+    // Rebuild lazily so attaching a batch of devices needs only one
+    // pass. Calls into devices run outside the table lock, even when
+    // two lookups race to populate the same index.
+    fn snapshot(&self) -> Arc<PortTable> {
+        let mut ports = self.ports.read().unwrap().clone();
+        // A direct scan beats hashing the ingress id, local address
+        // and network on the common two-device link.
+        if ports.list.len() < 4 || ports.index.as_ref().is_some_and(|index| !index.stale()) {
+            return ports;
+        }
+
+        let index = Index::build(&ports.list);
+        let mut current = self.ports.write().unwrap();
+        if !Arc::ptr_eq(&ports, &current) {
+            // A concurrent publication won. Finish this packet against
+            // the original membership without publishing over newer data.
+            drop(current);
+            if ports.index.is_some() {
+                Arc::make_mut(&mut ports).index = None;
+            }
+            return ports;
+        }
+        drop(ports);
+        // Changes during construction fall back to a live lookup for
+        // this packet. Never spin waiting for configuration to settle.
+        Arc::make_mut(&mut current).index = (!index.stale()).then(|| Arc::new(index));
+        current.clone()
     }
 
     fn route(&self, pkt: &Packet, source_id: u64) {
@@ -246,19 +288,19 @@ impl L3Hub {
             }
         };
 
-        let ports = self.ports.read().unwrap().clone();
+        let ports = self.snapshot();
 
         // A detached device may still hold the handler it was given; what
         // it sends is no longer the hub's to route.
-        let Some(source) = ports.iter().find(|p| p.id == source_id) else {
+        let Some(from) = ports.get(source_id) else {
             self.stats.record_dropped();
             return;
         };
 
-        if source.strict_rpf.load(Ordering::Relaxed)
+        if ports.list[from].strict_rpf.load(Ordering::Relaxed)
             && !pkt
                 .src_addr()
-                .is_some_and(|src| self.reverse_path_ok(&ports, source_id, src))
+                .is_some_and(|src| self.reverse_path_ok(&ports, from, src))
         {
             self.stats.record_dropped();
             return;
@@ -272,7 +314,7 @@ impl L3Hub {
         // still ends a flooding loop.
         if pkt.is_broadcast() || pkt.is_multicast() {
             let mut sent = 0u64;
-            for p in ports.iter() {
+            for p in &ports.list {
                 if p.id != source_id && self.stats.sent(p.dev.send(pkt)) {
                     sent += 1;
                 }
@@ -285,13 +327,15 @@ impl L3Hub {
             return;
         }
 
-        let out = match Self::select(&ports, source_id, dst) {
+        let out = match ports.select(from, dst) {
             Route::Port(p) => Some(p),
             Route::SenderNetwork | Route::Default => {
                 // Copied out rather than matched on the guard: the send below
                 // may re-enter this hub, which would then deadlock on the lock.
                 let default_route = *self.default_route.lock().unwrap();
-                default_route.and_then(|d| ports.iter().find(|p| p.id == d))
+                default_route
+                    .and_then(|d| ports.get(d))
+                    .map(|i| &ports.list[i])
             }
         };
         // Never back where it came from, the default route included.
@@ -309,7 +353,7 @@ impl L3Hub {
         let fwd = Packet::from_mut(&mut buf);
         if !fwd.decrement_hop_limit() {
             self.stats.record_dropped();
-            self.time_exceeded(pkt, &ports, source_id);
+            self.time_exceeded(pkt, &ports.list[from]);
             return;
         }
         if self.stats.sent(out.dev.send(fwd)) {
@@ -319,55 +363,9 @@ impl L3Hub {
         }
     }
 
-    /// Where a unicast packet to `dst` from `source_id` goes; the rules are
-    /// in the type's documentation.
-    fn select(ports: &[Arc<Port>], source_id: u64, dst: IpAddr) -> Route<'_> {
-        let mut best: Option<(u8, &Arc<Port>)> = None;
-        let mut sender_side = false;
-        for p in ports {
-            let mut longest = None;
-            let mut exact = false;
-            p.dev.for_each_route(&mut |prefix| {
-                if prefix.contains(dst) {
-                    longest = longest.max(Some(prefix.bits()));
-                    exact |= prefix.addr() == dst;
-                }
-            });
-            let Some(bits) = longest else {
-                continue;
-            };
-            if exact {
-                // A routed network can have the destination as its base
-                // address. Only an actual local address takes precedence.
-                let mut local = false;
-                p.dev
-                    .for_each_addr(&mut |prefix| local |= prefix.addr() == dst);
-                if local {
-                    return Route::Port(p);
-                }
-            }
-            match best {
-                Some((b, _)) if b > bits => continue,
-                Some((b, _)) if b == bits => {}
-                _ => {
-                    best = Some((bits, p));
-                    sender_side = false;
-                }
-            }
-            // Strictly first attached wins a tie, but the sender being one
-            // of the best makes the destination its side's.
-            sender_side |= p.id == source_id;
-        }
-        match best {
-            Some(_) if sender_side => Route::SenderNetwork,
-            Some((_, p)) => Route::Port(p),
-            None => Route::Default,
-        }
-    }
-
     /// Whether the hub would route `src` back to port `from`; see
     /// [`set_strict_rpf`](Self::set_strict_rpf).
-    fn reverse_path_ok(&self, ports: &[Arc<Port>], from: u64, src: IpAddr) -> bool {
+    fn reverse_path_ok(&self, ports: &PortTable, from: usize, src: IpAddr) -> bool {
         let link_scoped = match src {
             IpAddr::V4(a) => a.is_unspecified() || a.is_link_local(),
             IpAddr::V6(a) => a.is_unspecified() || a.is_unicast_link_local(),
@@ -375,17 +373,17 @@ impl L3Hub {
         if link_scoped {
             return true;
         }
-        match Self::select(ports, from, src) {
-            Route::Port(p) => p.id == from,
+        match ports.select(from, src) {
+            Route::Port(p) => p.id == ports.list[from].id,
             Route::SenderNetwork => true,
-            Route::Default => *self.default_route.lock().unwrap() == Some(from),
+            Route::Default => *self.default_route.lock().unwrap() == Some(ports.list[from].id),
         }
     }
 
     /// Tell the sender of an expired packet, if the hub has an address to
     /// speak from. `icmp::time_exceeded` refuses the cases RFC 1812 §4.3.2.7
     /// and RFC 4443 §2.4 forbid (errors about errors, multicast, ...).
-    fn time_exceeded(&self, orig: &Packet, ports: &[Arc<Port>], source_id: u64) {
+    fn time_exceeded(&self, orig: &Packet, source: &Port) {
         let src = *self.icmp_source.lock().unwrap();
         let from: IpAddr = match orig.version() {
             4 => match src.0 {
@@ -403,9 +401,7 @@ impl L3Hub {
         if !self.icmp_limit.allow() {
             return;
         }
-        if let Some(p) = ports.iter().find(|p| p.id == source_id) {
-            self.stats.sent(p.dev.send(Packet::from_slice(&reply)));
-        }
+        self.stats.sent(source.dev.send(Packet::from_slice(&reply)));
     }
 
     fn disconnect(&self, id: u64) {
@@ -414,14 +410,16 @@ impl L3Hub {
         // under the locks but release the device after both are gone.
         let removed = {
             let mut ports = self.ports.write().unwrap();
-            let Some(index) = ports.iter().position(|p| p.id == id) else {
+            let Some(index) = ports.get(id) else {
                 return;
             };
             let mut dr = self.default_route.lock().unwrap();
             if *dr == Some(id) {
                 *dr = None;
             }
-            Arc::make_mut(&mut ports).remove(index)
+            let table = Arc::make_mut(&mut ports);
+            table.index = None;
+            table.list.remove(index)
         };
         drop(removed);
     }
@@ -485,6 +483,7 @@ mod tests {
         prefix: Arc<Mutex<IpPrefix>>,
         secondary: Option<IpPrefix>,
         routes: Vec<IpPrefix>,
+        changes: Option<Arc<crate::RouteChanges>>,
     }
     impl L3Device for Sink {
         fn set_handler(&self, _h: L3Handler) {}
@@ -508,8 +507,15 @@ mod tests {
             self.for_each_addr(f);
             self.routes.iter().copied().for_each(f);
         }
+        fn route_changes(&self) -> Option<&crate::RouteChanges> {
+            self.changes.as_deref()
+        }
         fn set_addr(&self, p: IpPrefix) -> Result<()> {
-            *self.prefix.lock().unwrap() = p;
+            let mut prefix = self.prefix.lock().unwrap();
+            *prefix = p;
+            if let Some(changes) = &self.changes {
+                changes.changed();
+            }
             Ok(())
         }
         fn close(&self) -> Result<()> {
@@ -568,7 +574,7 @@ mod tests {
         impl Drop for Client {
             fn drop(&mut self) {
                 // Fail immediately instead of hanging on a regression.
-                assert!(self.0.ports.try_read().unwrap().is_empty());
+                assert!(self.0.ports.try_read().unwrap().list.is_empty());
                 assert!(self.0.default_route.try_lock().unwrap().is_none());
                 let handler = self.1.get_mut().unwrap().take().unwrap();
                 handler(Packet::from_slice(&v4([10, 0, 0, 1], [10, 0, 0, 2]))).unwrap();
@@ -608,6 +614,162 @@ mod tests {
 
     fn count(s: &Sink) -> usize {
         s.inner.lock().unwrap().len()
+    }
+
+    #[test]
+    fn mixing_indexed_and_live_devices_preserves_attachment_order_and_sender_ties() {
+        let mut dual = sink("10.0.0.1/8");
+        dual.secondary = Some("fd00::1/64".parse().unwrap());
+        dual.routes = vec![
+            "10.1.0.0/16".parse().unwrap(),
+            "fd01::/32".parse().unwrap(),
+            IpPrefix::default(),
+        ];
+        let mut other = sink("10.1.0.2/16");
+        other.routes = vec!["::/0".parse().unwrap(), "fd01::/64".parse().unwrap()];
+        let devices = [
+            dual,
+            other,
+            sink("10.1.0.1/16"),
+            sink("10.1.0.2/24"),
+            sink("fd00::2/64"),
+        ];
+        for mask in 0..(1 << devices.len()) {
+            let hub = Arc::new(L3Hub::new());
+            let _ports: Vec<_> = devices
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, mut dev)| {
+                    if mask & (1 << i) != 0 {
+                        dev.changes = Some(Arc::default());
+                    }
+                    hub.connect(Arc::new(dev))
+                })
+                .collect();
+            let indexed = hub.snapshot();
+            assert!(indexed.index.is_some());
+            let live = PortTable {
+                list: indexed.list.clone(),
+                index: None,
+            };
+            let result = |route| match route {
+                Route::Port(p) => Ok(p.id),
+                Route::SenderNetwork => Err(true),
+                Route::Default => Err(false),
+            };
+            for from in 0..devices.len() {
+                for addr in [
+                    "10.0.0.1",
+                    "10.1.0.0",
+                    "10.1.0.1",
+                    "10.1.0.2",
+                    "10.1.0.99",
+                    "10.1.1.1",
+                    "10.2.3.4",
+                    "203.0.113.3",
+                    "fd00::1",
+                    "fd00::2",
+                    "fd00::3",
+                    "fd01::",
+                    "fd01::8",
+                    "fd01:0:1::5",
+                    "2001:db8::1",
+                ] {
+                    let dst = addr.parse().unwrap();
+                    assert_eq!(
+                        result(indexed.select(from, dst)),
+                        result(live.select(from, dst)),
+                        "mask {mask}, source {from}, destination {dst}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_addresses_refresh_for_forward_and_reverse_paths() {
+        let hub = Arc::new(L3Hub::new());
+        let a = Arc::new(PipeL3::new("10.1.0.1/24".parse().unwrap()));
+        let ha = hub.connect(a.clone());
+        hub.set_strict_rpf(&ha, true);
+        let b = sink("10.2.0.1/24");
+        let hb = hub.connect(b.clone());
+        let _extra = [hub.connect(Sink::default()), hub.connect(Sink::default())];
+        a.set_handler(Arc::new(|_| Ok(())));
+        let send = |h: &L3HubHandle, src, dst| {
+            hub.route(Packet::from_slice(&v4(src, dst)), h.id);
+        };
+        let old = [10, 1, 0, 1];
+        let new = [10, 3, 0, 1];
+        let peer = [10, 2, 0, 1];
+        send(&ha, old, peer);
+        send(&hb, peer, old);
+        let before = hub.snapshot();
+        a.set_addr("10.3.0.1/24".parse().unwrap()).unwrap();
+        send(&ha, old, peer);
+        send(&hb, peer, old);
+        send(&ha, new, peer);
+        send(&hb, peer, new);
+        let after = hub.snapshot();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!((hub.stats().forwarded, hub.stats().dropped), (4, 2));
+        assert_eq!(count(&b), 2);
+        b.set_addr("10.4.0.1/24".parse().unwrap()).unwrap();
+        send(&ha, new, peer);
+        send(&ha, new, [10, 4, 0, 1]);
+        assert_eq!(count(&b), 3);
+        assert!(
+            Arc::ptr_eq(&after, &hub.snapshot()),
+            "live devices need no rebuild"
+        );
+        hb.close();
+        send(&ha, new, [10, 4, 0, 1]);
+        assert_eq!(count(&b), 3);
+    }
+
+    #[test]
+    fn change_during_index_build_falls_back_without_retrying() {
+        struct Moving(PipeL3, AtomicBool);
+        impl L3Device for Moving {
+            fn set_handler(&self, h: L3Handler) {
+                self.0.set_handler(h)
+            }
+            fn send(&self, _: &Packet) -> Result<()> {
+                Ok(())
+            }
+            fn addr(&self) -> IpPrefix {
+                self.0.addr()
+            }
+            fn route_changes(&self) -> Option<&crate::RouteChanges> {
+                self.0.route_changes()
+            }
+            fn set_addr(&self, prefix: IpPrefix) -> Result<()> {
+                self.0.set_addr(prefix)
+            }
+            fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            fn for_each_route(&self, f: &mut dyn FnMut(IpPrefix)) {
+                f(self.addr());
+                if self.1.swap(false, Ordering::Relaxed) {
+                    self.set_addr("10.3.0.1/24".parse().unwrap()).unwrap();
+                }
+            }
+        }
+        let hub = Arc::new(L3Hub::new());
+        let from = hub.connect(sink("10.1.0.1/24"));
+        let _moving = hub.connect(Moving(
+            PipeL3::new("10.2.0.1/24".parse().unwrap()),
+            AtomicBool::new(true),
+        ));
+        let _extra = [hub.connect(Sink::default()), hub.connect(Sink::default())];
+        let buf = v4([10, 1, 0, 1], [10, 3, 0, 1]);
+        hub.route(Packet::from_slice(&buf), from.id);
+        assert!(hub.ports.read().unwrap().index.is_none());
+        hub.route(Packet::from_slice(&buf), from.id);
+        assert!(hub.ports.read().unwrap().index.is_some());
+        assert_eq!(hub.stats().forwarded, 2);
     }
 
     #[test]
