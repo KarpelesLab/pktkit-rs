@@ -28,6 +28,16 @@ pub(super) struct DevFd {
 impl DevFd {
     pub(super) fn new(fd: OwnedFd) -> Result<DevFd> {
         let (wake_rx, wake_tx) = pipe()?;
+        // Poll must be the only operation that can block while holding the
+        // descriptor lock. This also covers a blocking fd adopted from an app
+        // and a device that loses readiness between poll and read.
+        // SAFETY: fd is live and both commands take integer arguments only.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         Ok(DevFd {
             fd: RwLock::new(Some(fd)),
             wake_rx,
@@ -51,8 +61,14 @@ impl DevFd {
         // A pipe with nothing in it has room for the byte, and nothing else
         // is ever written to it, so this cannot block.
         let b = 1u8;
-        // SAFETY: writes one byte from a live local to an fd we own.
-        unsafe { libc::write(self.wake_tx.as_raw_fd(), &b as *const u8 as *const _, 1) };
+        loop {
+            // SAFETY: writes one byte from a live local to an fd we own.
+            let n =
+                unsafe { libc::write(self.wake_tx.as_raw_fd(), &b as *const u8 as *const _, 1) };
+            if n >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
         drop(self.fd.write().unwrap().take());
         true
     }
@@ -66,23 +82,23 @@ impl DevFd {
                 "tuntap: device is closed",
             ));
         };
-        let mut written = 0;
-        while written < buf.len() {
+        while !buf.is_empty() {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
             // SAFETY: the slice is readable for its length, and the fd stays
             // open while we hold the read lock.
             let n = unsafe {
                 libc::write(
                     fd.as_raw_fd(),
-                    buf[written..].as_ptr() as *const libc::c_void,
-                    buf.len() - written,
+                    buf.as_ptr() as *const libc::c_void,
+                    buf.len(),
                 )
             };
             if n < 0 {
                 let e = io::Error::last_os_error();
                 match e.kind() {
                     io::ErrorKind::Interrupted => continue,
-                    // An fd handed to `from_fd` may be non-blocking: Android's
-                    // `VpnService.Builder.establish()` makes it so by default.
                     io::ErrorKind::WouldBlock => {
                         self.wait_writable(fd.as_raw_fd())?;
                         continue;
@@ -90,7 +106,14 @@ impl DevFd {
                     _ => return Err(e),
                 }
             }
-            written += n as usize;
+            if n as usize != buf.len() {
+                // Retrying a suffix would inject a second, malformed packet.
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "tuntap: short packet write",
+                ));
+            }
+            break;
         }
         Ok(())
     }

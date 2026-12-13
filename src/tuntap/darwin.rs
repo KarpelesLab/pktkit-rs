@@ -65,7 +65,9 @@ impl Tun {
 
     /// Run over a utun fd that is already open and connected, such as the
     /// one behind an iOS or macOS Packet Tunnel extension's
-    /// `NEPacketTunnelFlow`. Blocking or non-blocking both work.
+    /// `NEPacketTunnelFlow`. Both blocking and non-blocking fds work.
+    /// Adoption sets `O_NONBLOCK`, which also affects duplicates of the fd.
+    /// Leave that flag set until this device is closed.
     ///
     /// Packets keep the utun framing: a 4-byte protocol-family header is
     /// stripped from each read and put in front of each write.

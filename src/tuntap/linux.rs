@@ -76,11 +76,13 @@ impl Tun {
     /// (`ParcelFileDescriptor.detachFd()`). Needs no privileges of its own.
     ///
     /// The fd must carry bare IP packets: `IFF_TUN | IFF_NO_PI`, as
-    /// `VpnService` sets up. Blocking or non-blocking both work.
+    /// `VpnService` sets up. Both blocking and non-blocking fds work.
+    /// Adoption sets `O_NONBLOCK`, which also affects duplicates of the fd.
+    /// Leave that flag set until this device is closed.
     ///
     /// The name is asked of the fd (`TUNGETIFF`); `cfg.name` stands in when
     /// it cannot say, as when SELinux denies the ioctl. When it can, an fd in
-    /// TAP mode or with the 4-byte packet-information header is refused
+    /// TAP mode or with a packet-information or virtio header is refused
     /// rather than misread.
     ///
     /// The `Tun` owns the fd from here on: closing or dropping it closes the
@@ -319,6 +321,12 @@ fn check_tun_flags(flags: u16) -> Result<()> {
             "tuntap: the fd is not in TUN mode",
         ));
     }
+    if flags & libc::IFF_VNET_HDR as u16 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tuntap: the fd carries a virtio header",
+        ));
+    }
     if flags & libc::IFF_NO_PI as u16 == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -497,7 +505,10 @@ mod tests {
     fn close_releases_a_send_waiting_for_room() {
         use std::time::Duration;
 
-        let (tun, _peer) = adopted();
+        // Start with a *blocking* fd. Otherwise the test only exercises
+        // the path that already waits in poll before adoption.
+        let (dev, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let tun = Tun::from_fd(dev.into(), TuntapConfig::new("tun9")).unwrap();
         let tun = Arc::new(tun);
         let t = tun.clone();
         let sender = std::thread::spawn(move || {
@@ -530,6 +541,7 @@ mod tests {
         assert!(check_tun_flags((tun | no_pi) as u16).is_ok());
         // Other flags leave the packet format alone.
         assert!(check_tun_flags((tun | no_pi | libc::IFF_MULTI_QUEUE) as u16).is_ok());
+        assert!(check_tun_flags((tun | no_pi | libc::IFF_VNET_HDR) as u16).is_err());
         assert!(check_tun_flags(tun as u16).is_err());
         assert!(check_tun_flags((tap | no_pi) as u16).is_err());
     }
