@@ -39,7 +39,7 @@ pcap = []
 # QEMU userspace network socket protocol (client + listener).
 qemu = []
 
-# Linux/macOS TUN/TAP device support.
+# TUN/TAP devices on Linux, Android, Apple platforms and Windows.
 tuntap = ["dep:libc"]
 
 # Bind an L2 device to an existing interface with an AF_PACKET socket (Linux).
@@ -87,7 +87,7 @@ wg = [
     "purecrypto/rng",
 ]
 
-# OpenVPN server (TLS control channel + AES-CBC/GCM data channel).
+# OpenVPN server with TLS control, AES or ChaCha20-Poly1305 data channels.
 ovpn = [
     "dep:purecrypto",
     "purecrypto/hash",
@@ -126,14 +126,15 @@ full = [
 ]
 
 [dependencies]
-# libc is the only OS-FFI shim we use, gated behind features that need it.
-libc = { version = "0.2", optional = true }
-
 # All cryptography comes from purecrypto: primitives, X.509 and TLS in one
 # pure-Rust tree with no foreign code and no build script. `default-features`
 # is off so a build pulls only the modules the enabled pktkit features name --
 # `wg` does not compile the TLS stack, and `ovpn` does not compile ML-DSA.
 purecrypto = { version = "0.9", optional = true, default-features = false, features = ["std", "linux-getrandom"] }
+
+# Windows uses Win32 directly and the fullrust target issues raw syscalls.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))'.dependencies]
+libc = { version = "0.2", optional = true }
 
 # WASI has a CSPRNG (`random_get`), but purecrypto only binds it on request.
 # Asking here, per target, means `wg` and `ovpn` build on WASI without callers
@@ -149,6 +150,10 @@ purecrypto = { version = "0.9", optional = true, default-features = false, featu
 [lib]
 name = "pktkit"
 path = "src/lib.rs"
+
+[[example]]
+name = "tcp_snapshot"
+required-features = ["vclient"]
 
 # Hot-path microbenchmarks. No benchmark framework: the harness is a warmup and
 # a timed loop, which keeps the dev-dependency list empty.
