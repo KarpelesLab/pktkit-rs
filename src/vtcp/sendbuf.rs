@@ -187,6 +187,26 @@ impl SendBuf {
     }
 }
 
+impl super::snapshot::Wire for SendBuf {
+    fn encode(&self, w: &mut super::snapshot::Writer) {
+        // Don't retain plaintext that has already been acknowledged.
+        w.bytes(self.data());
+        w.put(&self.cap);
+        w.put(&self.una);
+        w.put(&self.nxt);
+    }
+
+    fn decode(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        Ok(Self {
+            buf: r.get()?,
+            head: 0,
+            cap: r.get()?,
+            una: r.get()?,
+            nxt: r.get()?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

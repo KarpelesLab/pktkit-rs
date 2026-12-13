@@ -501,6 +501,38 @@ impl Ecn {
     }
 }
 
+impl super::snapshot::Wire for IpEcn {
+    fn encode(&self, w: &mut super::snapshot::Writer) {
+        w.put(&self.0);
+    }
+    fn decode(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        let value = r.get()?;
+        if value > 3 {
+            return Err(super::snapshot::invalid());
+        }
+        Ok(Self(value))
+    }
+}
+
+wire_enum!(EcnMode { 0 => Off, 1 => Passive, 2 => Classic, 3 => Accurate });
+wire_enum!(Feedback { 0 => Off, 1 => Classic, 2 => Accurate });
+wire_struct!(Ecn {
+    fb,
+    ect,
+    respond,
+    demand_cwr,
+    queue_cwr,
+    r_cep,
+    s_cep,
+    ce_unacked,
+    last_ce,
+    synack,
+    syn_ip,
+    syns,
+    ack_now,
+    ce_frac,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -325,6 +325,37 @@ pub(crate) struct Counters {
     pub min_rtt_before: Option<std::time::Duration>,
 }
 
+wire_enum!(SlowStartExit { 0 => Delay, 1 => Loss, 2 => Ecn, 3 => Timeout });
+wire_enum!(Chrono { 0 => Idle, 1 => Busy, 2 => RwndLimited, 3 => SndbufLimited });
+wire_struct!(Chronos {
+    cur,
+    since,
+    busy,
+    rwnd,
+    sndbuf
+});
+wire_struct!(Counters {
+    bytes_sent,
+    bytes_retrans,
+    bytes_acked,
+    bytes_received,
+    segs_out,
+    segs_in,
+    data_segs_out,
+    data_segs_in,
+    total_retrans,
+    timeouts,
+    recoveries,
+    dsack_dups,
+    undos,
+    ce_received,
+    ecn_reductions,
+    delivery_rate,
+    delivered_before,
+    delivered_ce_before,
+    min_rtt_before,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

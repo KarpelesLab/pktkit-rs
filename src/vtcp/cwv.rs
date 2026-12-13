@@ -123,6 +123,9 @@ pub(crate) fn non_validated(pipe_ack: Option<u32>, cwnd: u32) -> bool {
     pipe_ack.is_some_and(|p| p < cwnd / 2)
 }
 
+wire_struct!(PipeAck { defined, cur, buckets, len }
+  check |v| v.len <= BUCKETS);
+
 #[cfg(test)]
 mod tests {
     use super::*;

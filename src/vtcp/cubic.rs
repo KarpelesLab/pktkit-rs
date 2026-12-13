@@ -231,6 +231,11 @@ impl Cubic {
 }
 
 impl CongestionController for Cubic {
+    fn checkpoint(&self, w: &mut super::snapshot::Writer) {
+        w.put(&super::CongestionKind::Cubic);
+        w.put(self);
+    }
+
     fn name(&self) -> &'static str {
         "cubic"
     }
@@ -535,6 +540,34 @@ impl HyStart {
         matches!(self.phase, Phase::Css { .. })
     }
 }
+
+wire_struct!(Epoch {
+    start,
+    k,
+    origin,
+    w_est
+});
+wire_struct!(Saved {
+    cwnd,
+    w_max,
+    cwnd_prior,
+    epoch,
+    hystart,
+    delay_min
+});
+wire_struct!(Cubic {
+    cwnd, ssthresh, mss, w_max, cwnd_prior, epoch, credit, delay_min, last_ack, tx_start,
+    hystart, saved, paced, css_entries,
+}
+  check |v| v.mss > 0);
+wire_enum!(Phase { 0 => SlowStart, 1 => Css { baseline, rounds }, 2 => Done });
+wire_struct!(HyStart {
+    phase,
+    window_end,
+    last_round_min,
+    round_min,
+    samples
+});
 
 #[cfg(test)]
 mod tests {

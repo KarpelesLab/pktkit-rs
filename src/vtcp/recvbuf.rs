@@ -488,6 +488,13 @@ impl RecvBuf {
     }
 }
 
+wire_struct!(OooEntry { seq, data }
+  check |v| !v.data.is_empty());
+wire_struct!(RecvBuf {
+    buf, nxt, nxt_off, ooo, ooo_mem, recent, window_size, adv_edge, dup,
+}
+  check |v| v.ooo_mem == v.ooo.values().map(OooEntry::cost).sum::<usize>());
+
 #[cfg(test)]
 mod tests {
     use super::*;

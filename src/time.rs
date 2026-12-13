@@ -124,7 +124,10 @@ mod host {
             let d = ms_to_duration(unsafe { now_ms() });
             let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
             let prev = LAST_NS.fetch_max(ns, Ordering::Relaxed);
-            Instant(Duration::from_nanos(ns.max(prev)))
+            // A fresh browser instance starts near zero. Leave room for
+            // timestamps restored from before the current VM was started.
+            const ORIGIN: Duration = Duration::from_secs(100 * 365 * 86400);
+            Instant(ORIGIN + Duration::from_nanos(ns.max(prev)))
         }
 
         /// Time elapsed from `earlier` to `self`; zero if `earlier` is later.

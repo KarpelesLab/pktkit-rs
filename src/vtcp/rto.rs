@@ -184,6 +184,16 @@ impl RtoState {
     }
 }
 
+wire_struct!(RtoState {
+    srtt,
+    rttvar,
+    rto,
+    measured,
+    timing,
+    time_sent,
+    time_seq
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

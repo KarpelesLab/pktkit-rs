@@ -1015,6 +1015,11 @@ impl Bbr {
 }
 
 impl CongestionController for Bbr {
+    fn checkpoint(&self, w: &mut super::snapshot::Writer) {
+        w.put(&super::CongestionKind::Bbr);
+        w.put(self);
+    }
+
     fn name(&self) -> &'static str {
         "bbr"
     }
@@ -1222,6 +1227,31 @@ impl CongestionController for Bbr {
         u32::MAX
     }
 }
+
+wire_enum!(State {
+    0 => Startup, 1 => Drain, 2 => ProbeBwDown, 3 => ProbeBwCruise, 4 => ProbeBwRefill, 5 =>
+    ProbeBwUp, 6 => ProbeRtt,
+});
+wire_enum!(AckPhase {
+    0 => Init, 1 => Refilling, 2 => ProbeStarting, 3 => ProbeFeedback, 4 => ProbeStopping,
+});
+wire_struct!(Bbr {
+    mss, cwnd, init_cwnd, state, pacing_gain, cwnd_gain, pacing_rate, has_seen_rtt, bw_hi,
+    max_bw, bw_shortterm, bw, bw_latest, inflight_latest, min_rtt, min_rtt_stamp,
+    probe_rtt_min_delay, probe_rtt_min_stamp, probe_rtt_expired, extra_acked, extra_acked_idx,
+    extra_acked_win_rtts, extra_acked_interval_start, extra_acked_delivered, inflight_longterm,
+    inflight_shortterm, next_round_delivered, round_start, round_count, rounds_since_probe_up,
+    drain_start_round, full_bw_reached, full_bw_now, full_bw, full_bw_count, ack_phase,
+    is_bw_probe_sample, bw_probe_up_acked, probe_up_acked_per_inc, bw_probe_up_rounds,
+    bw_probe_wait, cycle_stamp, prev_probe_too_high, prev_probe_precautionary, ecn,
+    ecn_in_round, ecn_alpha, alpha_last_delivered, alpha_last_delivered_ce, startup_ecn_rounds,
+    is_loss_in_round, loss_round_delivered, loss_round_start, loss_events_in_round,
+    probe_rtt_done_stamp, probe_rtt_round_done, idle_restart, mark_app_limited, prior_cwnd,
+    in_recovery, recovery_entered, packet_conservation, recovery_round, undo_state,
+    undo_bw_shortterm, undo_inflight_shortterm, undo_inflight_longterm, delivered, inflight,
+    cwnd_limited_now, cwnd_limited_prev, sack, now,
+}
+  check |v| v.mss > 0 && v.extra_acked_idx < 2 && v.bw_probe_up_rounds <= 30);
 
 #[cfg(test)]
 mod tests {

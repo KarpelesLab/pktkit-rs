@@ -198,6 +198,25 @@ pub(crate) struct FastOpen {
     pub slot: Option<Slot>,
 }
 
+// A listener's shared admission gate belongs to the driver. A pending
+// Fast Open handshake must acquire a real slot on this host before resuming.
+impl super::snapshot::Wire for Slot {
+    fn encode(&self, _: &mut super::snapshot::Writer) {}
+    fn decode(_: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        Gate::global().take().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "TCP Fast Open backlog is full",
+            )
+        })
+    }
+}
+
+wire_struct!(FastOpen {
+    offered, request, syn_data, cookie, syn_data_lost, data_acked, refuse_data, reply, scope,
+    accepted, slot,
+} skip { gate: None });
+
 #[cfg(test)]
 mod tests {
     use super::*;

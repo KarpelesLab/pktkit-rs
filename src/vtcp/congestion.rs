@@ -209,6 +209,8 @@ pub trait CongestionController: Send {
     fn cwnd(&self) -> u32;
     /// The slow-start threshold, in bytes; `u32::MAX` until the first loss.
     fn ssthresh(&self) -> u32;
+    /// Encode the active controller and all of its private state.
+    fn checkpoint(&self, w: &mut super::snapshot::Writer);
     /// The controller's name, as Linux's `tcp_congestion_ops` has it.
     fn name(&self) -> &'static str;
     /// Where HyStart++ stands, and how many times it has entered
@@ -253,6 +255,11 @@ pub(crate) fn slow_start_inc(bytes_acked: u32, mss: u32) -> u32 {
 }
 
 impl CongestionController for NewReno {
+    fn checkpoint(&self, w: &mut super::snapshot::Writer) {
+        w.put(&super::CongestionKind::NewReno);
+        w.put(self);
+    }
+
     fn name(&self) -> &'static str {
         "reno"
     }
@@ -407,6 +414,11 @@ impl HighSpeed {
 }
 
 impl CongestionController for HighSpeed {
+    fn checkpoint(&self, w: &mut super::snapshot::Writer) {
+        w.put(&super::CongestionKind::HighSpeed);
+        w.put(self);
+    }
+
     fn name(&self) -> &'static str {
         "highspeed"
     }
@@ -473,6 +485,27 @@ impl CongestionController for HighSpeed {
         self.ssthresh
     }
 }
+
+impl super::snapshot::Wire for Box<dyn CongestionController> {
+    fn encode(&self, w: &mut super::snapshot::Writer) {
+        self.checkpoint(w);
+    }
+
+    fn decode(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        use super::CongestionKind;
+        Ok(match r.get()? {
+            CongestionKind::Cubic => Box::new(r.get::<super::cubic::Cubic>()?),
+            CongestionKind::NewReno => Box::new(r.get::<NewReno>()?),
+            CongestionKind::HighSpeed => Box::new(r.get::<HighSpeed>()?),
+            CongestionKind::Bbr => Box::new(r.get::<super::bbr::Bbr>()?),
+        })
+    }
+}
+
+wire_struct!(NewReno { cwnd, ssthresh, mss, ca_acked }
+  check |v| v.mss > 0);
+wire_struct!(HighSpeed { cwnd, ssthresh, mss, ca_credit }
+  check |v| v.mss > 0);
 
 #[cfg(test)]
 mod tests {

@@ -250,6 +250,8 @@ pub fn has_sack_perm(opts: &[TcpOption]) -> bool {
     opts.iter().any(|o| o.kind == kind::SackPerm)
 }
 
+wire_struct!(SackBlock { left, right });
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,10 @@
 //! when [`Conn::next_deadline`] comes due: a timer fires only as precisely
 //! as it is driven.
 //!
+//! [`Conn::snapshot`] saves a connection, including unacknowledged data,
+//! reassembly queues, congestion control and timers. [`Conn::restore`]
+//! resumes it on a new clock without a handshake.
+//!
 //! Supported RFCs:
 //! - RFC 9293 (TCP, rolled-up): state machine and segment processing.
 //! - RFC 6298: RTO smoothing + Karn's algorithm, with Linux's constants
@@ -114,6 +118,9 @@
 //! Synchronous mutual recursion is avoided by the return-segments API: methods
 //! hand back outgoing bytes (`take_outgoing`) rather than calling a sink, so the
 //! caller drains them explicitly and the borrow checker keeps re-entrancy out.
+
+#[macro_use]
+pub(crate) mod snapshot;
 
 // The drivers' tick threads.
 #[cfg(all(

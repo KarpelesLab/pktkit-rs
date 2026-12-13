@@ -224,6 +224,26 @@ pub(crate) struct Probe {
     pub others_lost: bool,
 }
 
+wire_enum!(MtuProbing { 0 => Off, 1 => OnBlackHole, 2 => Always });
+wire_struct!(Search {
+    mode,
+    enabled,
+    low,
+    high,
+    max,
+    floor,
+    base,
+    fails,
+    last_size,
+    stamp
+});
+wire_struct!(Probe {
+    start,
+    end,
+    mtu,
+    others_lost
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

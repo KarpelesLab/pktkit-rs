@@ -219,6 +219,32 @@ impl Rate {
     }
 }
 
+wire_struct!(TxState {
+    delivered,
+    delivered_time,
+    first_sent,
+    lost,
+    delivered_ce,
+    tx_in_flight,
+    app_limited,
+});
+wire_struct!(Newest {
+    xmit,
+    end,
+    tx,
+    send_elapsed,
+    ack_elapsed
+});
+wire_struct!(Rate {
+    delivered,
+    delivered_time,
+    first_sent,
+    app_limited,
+    lost,
+    delivered_ce,
+    newest,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

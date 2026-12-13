@@ -221,6 +221,15 @@ pub(crate) fn sndbuf_target(cwnd: u32, mss: u32) -> usize {
     (cwnd.max(mss.saturating_mul(10)) as usize).saturating_mul(2)
 }
 
+wire_struct!(RcvSpace {
+    copied,
+    mark,
+    time,
+    space,
+    rtt,
+    rtt_mark
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

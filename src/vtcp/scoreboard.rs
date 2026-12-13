@@ -1154,6 +1154,35 @@ pub(crate) fn dsack_valid(b: SackBlock, snd_nxt: u32) -> bool {
     seq_after(b.right, b.left) && seq_before_eq(b.right, snd_nxt)
 }
 
+wire_struct!(Seg { start, end, xmit, tsval, tx, flags, rate }
+  check |v| v.end > v.start);
+wire_struct!(TxRec {
+    start,
+    end,
+    xmit,
+    tx
+});
+wire_struct!(WindowedMin { s, set });
+wire_struct!(Rack {
+    valid,
+    xmit,
+    end,
+    rtt,
+    rtt_from,
+    fack,
+    reordering_seen,
+    reordered,
+    reo_wnd_mult,
+    reo_wnd_persist,
+    dsack_round,
+    min_rtt,
+});
+wire_struct!(Scoreboard {
+    segs, una, una_off, sacked, sacked_segs, lost, lost_set, rack_on, tq, next_tx, epoch, rack,
+    sack_cache, rate, mss, lost_log,
+}
+  check |v| v.mss > 0);
+
 #[cfg(test)]
 mod tests {
     use super::*;

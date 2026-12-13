@@ -1014,6 +1014,63 @@ impl Conn {
         self.now
     }
 
+    /// Save the entire TCP state machine to a versioned binary image.
+    ///
+    /// This does not change the connection or send any segments. Save packets
+    /// already returned to the caller separately, along with the peer and the
+    /// rest of the virtual network. Prevent concurrent traffic while doing so.
+    /// Only resume one copy of a flow. A remote host outside a VM can time
+    /// out or advance its own state while the VM is stopped.
+    ///
+    /// Images include payloads, sequence numbers and Fast Open cookies.
+    /// Protect their confidentiality and authenticity like the VM's memory.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut w = super::snapshot::Writer::new(b"VTCP", wall_clock());
+        self.save_into(&mut w);
+        w.finish()
+    }
+
+    /// Resume a [`snapshot`](Self::snapshot) without a handshake or any I/O.
+    ///
+    /// All deadlines and packet ages move to the new monotonic clock. Time
+    /// spent suspended is excluded. Resume driving [`tick`](Self::tick) from
+    /// the restored [`next_deadline`](Self::next_deadline).
+    ///
+    /// Only load trusted images. The checksum detects corruption, it does not
+    /// authenticate the source. Unknown versions return `Unsupported`, damaged
+    /// images return `InvalidData`, and unavailable shared buffer budget or
+    /// Fast Open capacity returns `WouldBlock`. Save and load with the same
+    /// pktkit version. The format is independent of byte order and pointers.
+    pub fn restore(image: &[u8]) -> std::io::Result<Self> {
+        let mut r = super::snapshot::Reader::new(b"VTCP", image, wall_clock())?;
+        let conn = Self::load_from(&mut r)?;
+        r.finish()?;
+        Ok(conn)
+    }
+
+    pub(crate) fn save_into(&self, w: &mut super::snapshot::Writer) {
+        w.put(self);
+        w.put(&self.grown);
+    }
+
+    pub(crate) fn load_from(r: &mut super::snapshot::Reader<'_>) -> std::io::Result<Self> {
+        let mut conn: Self = r.get()?;
+        // Do not give Drop a charge until we actually own it. Partial
+        // reservations and later decode errors unwind through Drop as usual.
+        let growth = r.get()?;
+        if conn.rcv_grown > growth || growth > autotune::AUTOTUNE_BUDGET {
+            return Err(super::snapshot::invalid());
+        }
+        conn.grown = conn.reserve_growth(growth);
+        if conn.grown != growth {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "not enough TCP buffer budget to resume connection",
+            ));
+        }
+        Ok(conn)
+    }
+
     // --- Accessors ---------------------------------------------------------
 
     /// The current state.
@@ -5481,6 +5538,68 @@ fn _options_export_is_used(_o: &TcpOption) {
     let _ = options::kind::End;
 }
 
+wire_enum!(State {
+    0 => Closed, 1 => Listen, 2 => SynSent, 3 => SynReceived, 4 => Established, 5 => FinWait1, 6
+    => FinWait2, 7 => CloseWait, 8 => Closing, 9 => LastAck, 10 => TimeWait,
+});
+wire_enum!(LossState { 0 => Open, 1 => Recovery, 2 => Loss });
+wire_enum!(Frto { 0 => Off, 1 => First { head_end }, 2 => Second { rp } });
+wire_struct!(Undo {
+    marker,
+    pipe_prev,
+    timeout,
+    srtt_prev,
+    rttvar_prev,
+    retrans_ts,
+    eifel_end,
+    retrans,
+});
+wire_enum!(CongestionKind { 0 => Cubic, 1 => NewReno, 2 => HighSpeed, 3 => Bbr });
+wire_struct!(ConnConfig {
+    local_addr,
+    remote_addr,
+    local_port,
+    remote_port,
+    mss,
+    no_window_scaling,
+    enable_timestamps,
+    enable_sack,
+    congestion,
+    pacing,
+    slow_start_after_idle,
+    keepalive,
+    keepalive_idle,
+    keepalive_interval,
+    keepalive_count,
+    send_buf_size,
+    recv_buf_size,
+    send_buf_max,
+    recv_buf_max,
+    autotune,
+    fin_wait2_timeout,
+    time_wait,
+    nodelay,
+    ecn,
+    mtu_probing,
+    fast_open,
+});
+wire_struct!(Conn {
+    cfg, state, closed, send_buf, recv_buf, snd_wnd, max_snd_wnd, mss, mss_clamp, path_mss,
+    plpmtud, mtu_probe, black_hole_undo, cc, rto, rto_deadline, retries, score, ca, recover,
+    syn_lost, last_oow_ack, dup_acks, reno_sacked, undo, frto, rto_adapt, prr_delivered,
+    prr_out, recover_fs, reo_deadline, pto_deadline, tlp_end, tlp_retrans, pipe_ack, nvp_since,
+    last_data_sent, rtt_sampled, cwnd_blocked, is_cwnd_limited, max_flight, cwnd_usage_seq,
+    pace_credit, pace_stamp, pace_deadline, pace_srtt, pace_late, delack_deadline, quick_acks,
+    pingpong, rcv_mss, last_data_recv, ack_pushed, rcv_grown, snd_nospace, rcv_space,
+    snd_wnd_shift, rcv_wnd_shift, wscale_ok, ts_enabled, ts_ok, ts_recent, ts_recent_stamp,
+    ts_base, ts_offset, last_ack_sent, sack_enabled, sack_ok, dsack_out, snd_wl, rcv_adv,
+    syn_data, syn_data_end, irs, fin_pending, pending_fin_seq, fin_queued, fin_sent, released,
+    persist_deadline, persist_backoff, probes_out, orphan_probes, time_wait_deadline,
+    keepalive_deadline, keepalive_sent, last_recv, established_signaled, fin_recvd_signaled,
+    outgoing, outgoing_ecn, last_marks, tfo, ecn, rx_ecn, cwr_high, now, stats, chrono, ss_exit,
+} skip { budget: &autotune::GLOBAL, budget_share: None, grown: 0 }
+  check |v| v.mss > 0 && v.snd_wnd_shift <= 14 && v.rcv_wnd_shift <= 14);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5575,6 +5694,152 @@ mod tests {
         // Server processes the ACK, becomes ESTABLISHED.
         let _ = server.handle_segment(&ack);
         assert_eq!(server.state(), State::Established);
+    }
+
+    #[test]
+    fn snapshot_preserves_handshake_deadlines_and_pending_close() {
+        freeze();
+        let mut a = Conn::new(cfg(40172, 80).enable_timestamps(true));
+        let mut b = Conn::new(cfg(80, 40172).enable_timestamps(true));
+        let syn = a.connect();
+        let synack = b.accept_syn(&parse(&syn[0]));
+        let deadline = a.next_deadline().unwrap();
+        let ts = a.ts_now();
+        let images = (a.snapshot(), b.snapshot());
+        let downtime = Duration::from_secs(86400);
+        advance(downtime);
+        let mut a = Conn::restore(&images.0).unwrap();
+        let mut b = Conn::restore(&images.1).unwrap();
+        assert_eq!(a.next_deadline(), Some(deadline + downtime));
+        assert_eq!(a.ts_now(), ts);
+        assert!(a.tick().is_empty());
+        let ack = deliver(&mut a, &synack);
+        deliver(&mut b, &ack);
+        assert!(a.is_established() && b.is_established());
+        let fin = a.close();
+        let ack = deliver(&mut b, &fin);
+        let mut b = Conn::restore(&b.snapshot()).unwrap();
+        assert!(b.fin_received());
+        deliver(&mut a, &ack);
+        let mut a = Conn::restore(&a.snapshot()).unwrap();
+        assert_eq!(a.state(), State::FinWait2);
+        let last = b.close();
+        let final_ack = deliver(&mut a, &last);
+        assert_eq!(a.state(), State::TimeWait);
+        deliver(&mut b, &final_ack);
+        assert!(b.is_closed());
+        let mut a = Conn::restore(&a.snapshot()).unwrap();
+        advance(a.cfg.time_wait + Duration::from_secs(1));
+        a.tick();
+        assert!(a.is_closed());
+    }
+
+    #[test]
+    fn snapshot_reassembles_out_of_order_and_unread_data_across_controllers() {
+        freeze();
+        for kind in CONTROLLERS {
+            let mut a = Conn::new(
+                cfg(40170, 80)
+                    .congestion(kind)
+                    .nodelay(true)
+                    .enable_timestamps(true),
+            );
+            let mut b = Conn::new(
+                cfg(80, 40170)
+                    .congestion(kind)
+                    .nodelay(true)
+                    .enable_timestamps(true),
+            );
+            drive_handshake(&mut a, &mut b);
+            let data: Vec<u8> = (0..4000).map(|i| (i % 251) as u8).collect();
+            let (n, mut pkts) = a.write(&data);
+            assert_eq!(n, data.len());
+            // BBR always paces. Dispatch the rest of the initial flight.
+            while let Some(next) = a.pace_deadline {
+                advance(next.saturating_duration_since(clock()) + Duration::from_micros(1));
+                pkts.extend(a.tick());
+            }
+            assert_eq!(pkts.len(), 3, "{kind:?}");
+            advance(Duration::from_millis(1));
+            let acks = deliver(&mut b, &[pkts[0].clone(), pkts[2].clone()]);
+            deliver(&mut a, &acks);
+            let mut buf = [0u8; 4000];
+            assert_eq!(b.read(&mut buf[..42]), 42);
+            let a_image = a.snapshot();
+            let b_image = b.snapshot();
+            let before = a.info();
+            advance(Duration::from_secs(3600));
+            let mut a = Conn::restore(&a_image).unwrap();
+            let mut b = Conn::restore(&b_image).unwrap();
+            assert_eq!(a.snapshot(), a_image);
+            assert_eq!(b.snapshot(), b_image);
+            assert_eq!(a.info().congestion, before.congestion);
+            assert_eq!(a.info().cwnd, before.cwnd);
+            assert_eq!(a.info().unacked, before.unacked);
+            assert!(before.sacked > 0);
+            let ack = deliver(&mut b, &pkts[1..2]);
+            deliver(&mut a, &ack);
+            assert_eq!(b.read(&mut buf[42..]), buf.len() - 42);
+            assert_eq!(&buf[..], &data[..]);
+            assert_eq!(a.info().unacked, 0);
+        }
+    }
+
+    #[test]
+    fn snapshot_retransmits_lost_payload_and_preserves_unsent_bytes() {
+        freeze();
+        let (mut a, mut b) = established(40173);
+        let (_, lost) = a.write(b"first");
+        assert_eq!(lost.len(), 1);
+        a.write(b"second");
+        let image = a.snapshot();
+        advance(Duration::from_secs(1000));
+        let mut a = Conn::restore(&image).unwrap();
+        assert!(a.tick().is_empty());
+        for _ in 0..12 {
+            let Some(next) = a.next_deadline() else {
+                break;
+            };
+            advance(next.saturating_duration_since(clock()) + Duration::from_millis(1));
+            let mut sent = a.tick();
+            for _ in 0..5 {
+                let mut ack = deliver(&mut b, &sent);
+                ack.extend(b.tick());
+                sent = deliver(&mut a, &ack);
+                if sent.is_empty() {
+                    break;
+                }
+            }
+            if b.readable() == 11 {
+                break;
+            }
+        }
+        let mut data = [0; 11];
+        assert_eq!(b.read(&mut data), 11);
+        assert_eq!(&data, b"firstsecond");
+        assert!(a.info().bytes_retrans >= 5);
+    }
+
+    #[test]
+    fn snapshot_rejects_damage_and_restores_buffer_charges() {
+        let (mut a, _) = tuned_pair(40174, tuned, 1 << 20);
+        a.grow_recv(512 * 1024);
+        assert!(a.grown > 0);
+        let mut bytes = a.snapshot();
+        let b = Conn::restore(&bytes).unwrap();
+        assert_eq!(b.grown, a.grown);
+        assert_eq!(b.rcv_grown, a.rcv_grown);
+        assert!(std::ptr::eq(b.budget, &autotune::GLOBAL));
+        for n in [0, 1, 4, 8, bytes.len() / 2, bytes.len() - 1] {
+            assert!(Conn::restore(&bytes[..n]).is_err());
+        }
+        bytes[25] ^= 1;
+        assert_eq!(
+            Conn::restore(&bytes).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let unknown = super::super::snapshot::Writer::new(b"NOPE", clock()).finish();
+        assert!(Conn::restore(&unknown).is_err());
     }
 
     #[test]
