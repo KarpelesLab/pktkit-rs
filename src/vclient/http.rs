@@ -6,7 +6,7 @@
 //! the security boundary); this is plain HTTP suitable for talking to
 //! services reachable through the tunnel. The connection crosses the virtual
 //! network, but a host name is resolved first with
-//! [`Client::resolve`], from the host's own sockets.
+//! [`Client::resolve`], over the host or virtual network as configured.
 
 use super::Client;
 use crate::time::Instant;

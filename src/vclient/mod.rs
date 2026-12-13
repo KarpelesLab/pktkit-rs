@@ -11,7 +11,7 @@
 #![cfg_attr(
     not(target_family = "wasm"),
     doc = "- [`Client::dial_tcp`] blocks until connected, with timers on a per-client tick thread.
-- [`Resolver`] and [`Client::resolve`] query A and AAAA records over host sockets.
+- [`Resolver`] and [`Client::resolve`] query A and AAAA records over host or virtual sockets.
 - [`Client::http_get`] and [`Client::http`] exchange HTTP/1.1 [`Request`]s and [`Response`]s."
 )]
 //!
@@ -20,9 +20,8 @@
 //! Without threads nothing may block, so on `wasm32` the handles never wait
 //! (they return [`WouldBlock`](std::io::ErrorKind::WouldBlock) instead),
 //! connections are opened with [`Client::dial_tcp_nonblocking`], and the
-//! caller drives the TCP timers with [`Client::tick`]. The resolver (host UDP
-//! sockets) and the HTTP client (built on blocking reads) are not available
-//! there.
+//! caller drives the TCP timers with [`Client::tick`]. DNS and HTTP require
+//! blocking reads and are unavailable there.
 
 mod client;
 pub(crate) mod dns;

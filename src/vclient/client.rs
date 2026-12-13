@@ -39,9 +39,13 @@ pub struct ClientConfig {
     ///     .secondary_prefix("2001:db8::2/64".parse().unwrap()));
     /// ```
     pub secondary_prefix: Option<IpPrefix>,
-    /// DNS servers `Client::resolve` queries, from the host's own sockets.
+    /// DNS servers queried by `Client::resolve` and the HTTP client.
     /// The client learns none by itself; empty means `resolve` fails.
     pub dns: Vec<IpAddr>,
+    /// Send DNS queries and any TCP retries over the virtual network.
+    /// By default the host's UDP and TCP sockets are used. When this is
+    /// enabled, DNS failures never cause fallback to the host network.
+    pub virtual_dns: bool,
     /// The MTU of the link the client sends on, 1500 when unset. TCP sizes
     /// its segments for it: the MSS a connection advertises, and the most
     /// it sends with, is this less 40 bytes of IPv4 and TCP headers (60
@@ -68,6 +72,7 @@ setters! {
         some prefix: IpPrefix;
         some secondary_prefix: IpPrefix;
         set dns: Vec<IpAddr>;
+        set virtual_dns: bool;
         some mtu: u32;
         set tcp: Tuning;
     }
@@ -255,19 +260,21 @@ impl Client {
         self.cfg.lock().unwrap().dns = dns;
     }
 
-    /// Resolve `host` using the configured DNS servers (via the host's real
-    /// UDP sockets — see [`Resolver`](super::Resolver)). Absent on `wasm32`,
-    /// which has no host sockets.
+    /// Resolve `host` over the configured DNS servers. An IP literal is
+    /// returned as is. Enable [`ClientConfig::virtual_dns`] for servers
+    /// reachable through this client. Absent on `wasm32`.
     #[cfg(not(target_family = "wasm"))]
     pub fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
-        let dns = self.cfg.lock().unwrap().dns.clone();
-        if dns.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no DNS servers configured",
-            ));
+        let (dns, virtual_dns) = {
+            let cfg = self.cfg.lock().unwrap();
+            (cfg.dns.clone(), cfg.virtual_dns)
+        };
+        let resolver = super::Resolver::from_servers(dns);
+        if virtual_dns {
+            resolver.resolve_via(self, host)
+        } else {
+            resolver.resolve(host)
         }
-        super::Resolver::from_servers(dns).resolve(host)
     }
 }
 

@@ -1,19 +1,11 @@
 //! DNS resolver.
 //!
-//! [`wire`] holds the pure RFC 1035 query builder and response parser (no
-//! I/O — easy to unit test). [`Resolver`] runs those over a real
-//! [`UdpSocket`], querying each configured server in turn until one answers,
-//! and asks again over TCP when the answer comes back truncated.
-//!
-//! Lookups do not traverse the virtual network: the `Resolver`, and
-//! [`Client::resolve`](super::Client::resolve) and the HTTP client built on
-//! it, send their queries from the host's real sockets, so they see the
-//! host's routes and the servers must be reachable from the host. A server
-//! only reachable inside the virtual network needs a query of the caller's
-//! own, sent over a [`UdpConn`](super::UdpConn).
+//! [`wire`] holds the pure RFC 1035 query builder and response parser.
+//! The resolver tries each configured server in turn over UDP and retries
+//! truncated replies over TCP on the same network (host or virtual).
 
-// The resolver needs host UDP sockets, which wasm does not have. The codec
-// still builds there (the fuzz targets use it), with nothing to call it.
+// The codec still builds on wasm for the fuzz targets. Blocking DNS calls
+// require a thread that can wait for a reply.
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 #[cfg(not(target_family = "wasm"))]
@@ -354,8 +346,9 @@ fn time_left(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
     super::time_left(deadline, "DNS query timed out")
 }
 
-/// A DNS resolver over the host's real sockets (UDP, then TCP for a
-/// truncated answer); its queries do not cross the virtual network.
+/// DNS over UDP, with TCP fallback on truncated replies. [`Self::resolve`]
+/// and [`Self::query`] use the host's sockets. To keep both transports on
+/// the virtual network, use [`Self::resolve_via`] or [`Self::query_via`].
 #[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone)]
 pub struct Resolver {
@@ -384,12 +377,21 @@ impl Resolver {
     /// Resolve `name` to a list of addresses (A then AAAA). If `name` is
     /// already an IP literal, it is returned directly.
     pub fn resolve(&self, name: &str) -> io::Result<Vec<IpAddr>> {
+        self.resolve_on(None, name)
+    }
+
+    /// Resolve a name or literal IP over `client`, using only virtual sockets.
+    pub fn resolve_via(&self, client: &super::Client, name: &str) -> io::Result<Vec<IpAddr>> {
+        self.resolve_on(Some(client), name)
+    }
+
+    fn resolve_on(&self, client: Option<&super::Client>, name: &str) -> io::Result<Vec<IpAddr>> {
         if let Ok(ip) = name.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        let mut all = self.query(name, RecordType::A)?;
+        let mut all = self.query_on(client, name, RecordType::A)?;
         // Best-effort AAAA; ignore errors so an A-only host still resolves.
-        if let Ok(v6) = self.query(name, RecordType::Aaaa) {
+        if let Ok(v6) = self.query_on(client, name, RecordType::Aaaa) {
             all.extend(v6);
         }
         if all.is_empty() {
@@ -403,6 +405,25 @@ impl Resolver {
 
     /// Query a single record type across the configured servers.
     pub fn query(&self, name: &str, rtype: RecordType) -> io::Result<Vec<IpAddr>> {
+        self.query_on(None, name, rtype)
+    }
+
+    /// Query one record type over `client`, using only virtual sockets.
+    pub fn query_via(
+        &self,
+        client: &super::Client,
+        name: &str,
+        rtype: RecordType,
+    ) -> io::Result<Vec<IpAddr>> {
+        self.query_on(Some(client), name, rtype)
+    }
+
+    fn query_on(
+        &self,
+        client: Option<&super::Client>,
+        name: &str,
+        rtype: RecordType,
+    ) -> io::Result<Vec<IpAddr>> {
         if self.cfg.servers.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -411,7 +432,7 @@ impl Resolver {
         }
         let mut last_err = io::Error::other("no servers tried");
         for server in &self.cfg.servers {
-            match self.query_one(*server, name, rtype) {
+            match self.query_one(client, *server, name, rtype) {
                 Ok(addrs) => return Ok(addrs),
                 Err(e) => last_err = e,
             }
@@ -421,6 +442,7 @@ impl Resolver {
 
     fn query_one(
         &self,
+        client: Option<&super::Client>,
         server: SocketAddr,
         name: &str,
         rtype: RecordType,
@@ -432,26 +454,44 @@ impl Resolver {
             randomize_case(&mut query);
         }
 
-        let bind = if server.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        // A fresh socket on an OS-chosen port, connected so that the kernel
-        // drops datagrams from anyone but the server: an off-path forger then
-        // has to guess the port as well as the ID. Connecting also surfaces
-        // a port-unreachable reply at once, rather than as a timeout.
-        let sock = UdpSocket::bind(bind)?;
-        sock.connect(server)?;
-        sock.send(&query)?;
-
-        // One deadline for the whole exchange: stray datagrams must not
-        // extend it. A timeout past what an Instant can hold is none.
+        // A new connected socket per query filters replies by both
+        // endpoints and surfaces an ICMP port unreachable immediately.
+        enum Socket {
+            Host(UdpSocket),
+            Virtual(super::UdpConn),
+        }
         let deadline = Instant::now().checked_add(self.cfg.timeout);
+        let sock = if let Some(client) = client {
+            let sock = client.dial_udp(server)?;
+            sock.send(&query)?;
+            Socket::Virtual(sock)
+        } else {
+            let bind = if server.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let sock = UdpSocket::bind(bind)?;
+            sock.connect(server)?;
+            sock.send(&query)?;
+            Socket::Host(sock)
+        };
+
+        // One deadline for the whole exchange, including stray datagrams.
         let mut buf = [0u8; 1500];
         loop {
-            sock.set_read_timeout(time_left(deadline)?)?;
-            let n = match sock.recv(&mut buf) {
+            let left = time_left(deadline)?;
+            let received = match &sock {
+                Socket::Host(s) => {
+                    s.set_read_timeout(left)?;
+                    s.recv(&mut buf)
+                }
+                Socket::Virtual(s) => {
+                    s.set_read_timeout(left);
+                    s.recv(&mut buf)
+                }
+            };
+            let n = match received {
                 Ok(n) => n,
                 Err(e)
                     if matches!(
@@ -485,7 +525,7 @@ impl Resolver {
             if resp[2] & 0x02 != 0 {
                 // TC: the answer did not fit in a datagram, and what came
                 // is not all of it. Ask again over TCP (RFC 7766 §5).
-                return self.query_tcp(server, &query, deadline);
+                return self.query_tcp(client, server, &query, deadline);
             }
             return wire::parse_response(resp, &query)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
@@ -497,6 +537,7 @@ impl Resolver {
     /// query this retries, so one server never costs more than the timeout.
     fn query_tcp(
         &self,
+        client: Option<&super::Client>,
         server: SocketAddr,
         query: &[u8],
         deadline: Option<Instant>,
@@ -504,23 +545,44 @@ impl Resolver {
         use std::io::{Read, Write};
 
         let left = || time_left(deadline);
-        let mut s = match left()? {
-            Some(t) => std::net::TcpStream::connect_timeout(&server, t)?,
-            None => std::net::TcpStream::connect(server)?,
-        };
-        s.set_write_timeout(left()?)?;
         let mut msg = Vec::with_capacity(2 + query.len());
         msg.extend_from_slice(&(query.len() as u16).to_be_bytes());
         msg.extend_from_slice(query);
-        s.write_all(&msg)?;
+        enum Stream {
+            Host(std::net::TcpStream),
+            Virtual(super::TcpConn),
+        }
+        let mut stream = if let Some(client) = client {
+            let mut s = client.dial_tcp_timeout(server, left()?.unwrap_or(Duration::MAX))?;
+            s.set_write_timeout(left()?);
+            s.write_all(&msg)?;
+            Stream::Virtual(s)
+        } else {
+            let mut s = match left()? {
+                Some(t) => std::net::TcpStream::connect_timeout(&server, t)?,
+                None => std::net::TcpStream::connect(server)?,
+            };
+            s.set_write_timeout(left()?)?;
+            s.write_all(&msg)?;
+            Stream::Host(s)
+        };
         // A read timeout bounds each recv, not read_exact as a whole: a
         // server trickling one byte per timeout would hold the query for as
         // many timeouts as the length it announced. So read in a loop, and
         // give each read only what is left of the deadline.
         let mut read = |mut buf: &mut [u8]| -> io::Result<()> {
             while !buf.is_empty() {
-                s.set_read_timeout(left()?)?;
-                match s.read(buf) {
+                let received = match &mut stream {
+                    Stream::Host(s) => {
+                        s.set_read_timeout(left()?)?;
+                        s.read(buf)
+                    }
+                    Stream::Virtual(s) => {
+                        s.set_read_timeout(left()?);
+                        s.read(buf)
+                    }
+                };
+                match received {
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -920,6 +982,67 @@ mod tests {
         );
         let ips = r.query("example.test", RecordType::A).unwrap();
         assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]);
+    }
+
+    #[test]
+    fn virtual_dns_stays_on_the_virtual_network_for_udp_and_tcp() {
+        use crate::vclient::{Client, ClientConfig};
+        use crate::{L3Device, Packet, Protocol, build, connect_l3};
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        let src = Ipv4Addr::new(192, 0, 2, 1);
+        let dst = Ipv4Addr::new(192, 0, 2, 53);
+        let client = Client::new(
+            ClientConfig::default()
+                .prefix("192.0.2.1/24".parse().unwrap())
+                .dns(vec![dst.into()])
+                .virtual_dns(true),
+        );
+        let server = Client::new(ClientConfig::default().prefix("192.0.2.53/24".parse().unwrap()));
+        connect_l3(client.clone(), server.clone());
+        let listener = server.listen_tcp(53).unwrap();
+        let weak = Arc::downgrade(&client);
+        client.set_handler(Arc::new(move |p| {
+            if p.ip_protocol() != Protocol::UDP {
+                return server.send(p);
+            }
+            let udp = p.payload();
+            let port = u16::from_be_bytes([udp[0], udp[1]]);
+            let query = &udp[8..];
+            let mut response = response_to(query);
+            // Truncate the A response, then answer AAAA over virtual UDP.
+            if query[query.len() - 3] == 1 {
+                response[2] |= 2;
+            } else {
+                let addr = "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap();
+                push_rr(&mut response, &[0xc0, 12], 28, 1, &addr.octets());
+            }
+            let payload = build::build_udp(dst.into(), src.into(), 53, port, &response);
+            let bytes = build::build_ipv4(dst, src, Protocol::UDP, 64, &payload);
+            weak.upgrade().unwrap().send(Packet::from_slice(&bytes))
+        }));
+        let task = std::thread::spawn(move || {
+            let mut conn = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut len = [0; 2];
+            conn.read_exact(&mut len).unwrap();
+            let mut q = vec![0; u16::from_be_bytes(len) as usize];
+            conn.read_exact(&mut q).unwrap();
+            let response = answer(&q, [192, 0, 2, 42]);
+            conn.write_all(&(response.len() as u16).to_be_bytes())
+                .unwrap();
+            conn.write_all(&response).unwrap();
+        });
+        let ips = client.resolve("big.test").unwrap();
+        assert_eq!(
+            ips,
+            [
+                "192.0.2.42".parse::<IpAddr>().unwrap(),
+                "2001:db8::1".parse().unwrap()
+            ]
+        );
+        task.join().unwrap();
     }
 
     #[test]
