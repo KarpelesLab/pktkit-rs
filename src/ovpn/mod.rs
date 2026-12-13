@@ -24,10 +24,10 @@
 //! `Server`'s maintenance loop), and peer-info / repeated `PUSH_REQUEST`
 //! control messages are handled after authentication.
 //!
-//! Not implemented:
-//! - tls-crypt / tls-auth HMAC wrapping of control packets. Without it
-//!   anyone can send a hard reset from a client's address; see
-//!   [`Peer`] for how such resets are kept from disturbing a session.
+//! Optional [`ControlProtection`] applies `tls-auth` or `tls-crypt` v1 to
+//! all control packets, including stateless UDP resets. Without protection
+//! (the default), anyone can send an unauthenticated reset. See [`Peer`]
+//! for how such resets are kept from disturbing an established session.
 
 #[cfg(not(target_family = "wasm"))]
 mod adapter;
@@ -43,6 +43,7 @@ pub(crate) mod packet_ctrl;
 mod peer;
 mod pkcs5;
 mod prf;
+mod protection;
 mod reliable;
 #[cfg(not(target_family = "wasm"))]
 mod server;
@@ -56,8 +57,10 @@ pub use addr::{PeerKey, Transport};
 pub(crate) use consts::{CipherBlockMethod, CipherCryptoAlg, GCM};
 pub(crate) use opcode::Opcode;
 // For the fuzz body, which parses the options string on its own.
+pub use options::AuthHash;
 #[cfg(feature = "fuzzing")]
 pub(crate) use options::Options;
 pub use peer::{AuthInfo, AuthRequest, OnAuth, Peer, PeerConfig, PeerOutput, PeerTimers, Topology};
+pub use protection::{ControlProtection, StaticKey};
 #[cfg(not(target_family = "wasm"))]
 pub use server::{OnConnect, OnData, OnDisconnect, Server, ServerConfig};

@@ -80,8 +80,11 @@ pub const DATAGRAM_OVERHEAD: usize = 40 + 8;
 /// id, ACK count, [`CONTROL_SEND_ACK_MAX`] ACKs and the session id they
 /// name, and packet id.
 pub const MAX_CONTROL_HEADER_SIZE: usize = 1 + 8 + 1 + 4 * CONTROL_SEND_ACK_MAX + 8 + 4;
+/// Room for a long packet id and the largest control MAC (SHA-512).
+const MAX_CONTROL_PROTECTION: usize = 8 + 64;
 /// Most TLS bytes a control packet carries.
-pub const CONTROL_CHANNEL_MTU: usize = TLS_MTU - DATAGRAM_OVERHEAD - MAX_CONTROL_HEADER_SIZE;
+pub const CONTROL_CHANNEL_MTU: usize =
+    TLS_MTU - DATAGRAM_OVERHEAD - MAX_CONTROL_HEADER_SIZE - MAX_CONTROL_PROTECTION;
 
 /// Most TLS bytes a received control packet may carry. OpenVPN 2.6 sizes
 /// its control-channel buffers at `max(1500, tls-mtu) + 100` (ssl.c

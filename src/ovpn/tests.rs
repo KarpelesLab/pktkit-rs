@@ -2302,6 +2302,30 @@ fn write_ctrl_string(buf: &mut Vec<u8>, s: &str) {
 #[test]
 #[ignore = "requires the OpenVPN 2.6 executable and UDP loopback"]
 fn openvpn_client_interop() {
+    use super::{AuthHash, ControlProtection, StaticKey};
+    use std::fmt::Write;
+    let mut text = String::from("-----BEGIN OpenVPN Static key V1-----\n");
+    for n in 0..256 {
+        write!(text, "{n:02x}").unwrap();
+        if n % 16 == 15 {
+            text.push('\n');
+        }
+    }
+    text += "-----END OpenVPN Static key V1-----";
+    let key = || text.parse::<StaticKey>().unwrap();
+    check_client(None, "");
+    check_client(
+        Some(ControlProtection::tls_auth(key(), AuthHash::Sha256, Some(0)).unwrap()),
+        &format!("key-direction 1\n<tls-auth>\n{text}\n</tls-auth>"),
+    );
+    check_client(
+        Some(ControlProtection::tls_crypt(key())),
+        &format!("<tls-crypt>\n{text}\n</tls-crypt>"),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn check_client(protection: Option<super::ControlProtection>, config: &str) {
     use std::io::Write;
     use std::net::UdpSocket;
     use std::process::{Command, Stdio};
@@ -2322,6 +2346,9 @@ fn openvpn_client_interop() {
     let mut server = Peer::new(server_config(), *b"SERVERID", auth)
         .unwrap()
         .with_timers(PeerTimers::default().keepalive_interval(Duration::from_secs(1)));
+    if let Some(protection) = protection {
+        server = server.with_control_protection(protection);
+    }
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(250)))
         .unwrap();
@@ -2347,6 +2374,7 @@ tls-version-max 1.2
 verb 1
 auth-nocache
 verify-x509-name ovpn-test name
+{config}
 <ca>
 {TEST_CERT}</ca>
 <auth-user-pass>

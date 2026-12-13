@@ -299,7 +299,7 @@ fn cbc_decrypt(key: &[u8], iv: &[u8; 16], buf: &mut [u8]) -> io::Result<()> {
 
 /// HMAC of `data` under the first `auth.size()` bytes of `key` (the key
 /// material's HMAC slots are 64 bytes, room for SHA-512's).
-fn hmac_compute(auth: AuthHash, key: &[u8], data: &[u8]) -> [u8; 64] {
+pub(super) fn hmac_compute(auth: AuthHash, key: &[u8], data: &[u8]) -> [u8; 64] {
     let mut out = [0u8; 64];
     match auth {
         AuthHash::Sha1 => {

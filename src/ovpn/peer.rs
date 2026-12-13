@@ -38,15 +38,16 @@ use std::time::Duration;
 
 use purecrypto::tls::Connection as TlsConnection;
 
-use super::Opcode;
 use super::consts::{KEY_EXPANSION_ID, KEY_METHOD_MASK, OPENVPN_PING};
 use super::data;
 use super::keys::PeerKeys;
 use super::options::Options;
 use super::packet_ctrl::ControlPacket;
 use super::prf::prf10;
+use super::protection::{PacketId, Replay};
 use super::reliable::Reliable;
 use super::window::Window;
+use super::{ControlProtection, Opcode};
 use crate::time::Instant;
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -397,6 +398,8 @@ const CLIENT_RENEGOTIATIONS: (u32, Duration) = (4, Duration::from_secs(60));
 
 /// One OpenVPN peer (one client address).
 pub struct Peer {
+    protection: Option<ControlProtection>,
+    sent_control: PacketId,
     config: Arc<purecrypto::tls::Config>,
     on_auth: OnAuth,
     /// Local session id for the first session; later ones draw a random id.
@@ -475,6 +478,8 @@ impl Peer {
     ) -> Peer {
         let now = Instant::now();
         Peer {
+            protection: None,
+            sent_control: PacketId::default(),
             config,
             on_auth,
             first_local_id: Some(local_id),
@@ -491,7 +496,15 @@ impl Peer {
         }
     }
 
-    /// Whether `data` is a datagram that opens a session: a well-formed
+    /// Require protected control packets. Set this before processing the
+    /// first packet, and use [`ControlProtection::is_session_start`] for
+    /// admission checks on packets from unknown addresses.
+    pub fn with_control_protection(mut self, protection: ControlProtection) -> Peer {
+        self.protection = Some(protection);
+        self
+    }
+
+    /// Whether `data` is an unwrapped datagram that opens a session: a well-formed
     /// `P_CONTROL_HARD_RESET_CLIENT_V2`, packet 0 on key 0. A server should
     /// allocate a peer for an unknown address only on one of these.
     pub fn is_session_start(data: &[u8]) -> bool {
@@ -520,6 +533,10 @@ impl Peer {
             .first_local_id
             .ok_or_else(|| invalid("the peer already opened a session"))?;
         let session = Session::after_reset(local_id, remote_id, self.timers);
+        if self.protection.is_some() {
+            // The stateless server reset already used outer packet id 1.
+            self.sent_control.next();
+        }
         self.first_local_id = None;
         self.initial = Some(session);
         Ok(())
@@ -751,7 +768,15 @@ impl Peer {
             Opcode::CONTROL_HARD_RESET_CLIENT_V2
             | Opcode::CONTROL_SOFT_RESET_V1
             | Opcode::CONTROL_V1
-            | Opcode::ACK_V1 => self.handle_control(key_id, data, now)?,
+            | Opcode::ACK_V1 => match &self.protection {
+                Some(protection) => {
+                    let (inner, id) = protection
+                        .open(data)
+                        .ok_or_else(|| invalid("control packet failed authentication"))?;
+                    self.handle_control(key_id, &inner, Some(id), now)?
+                }
+                None => self.handle_control(key_id, data, None, now)?,
+            },
             _ => return Err(invalid(format!("unexpected opcode {opcode}"))),
         };
         // Only a packet that got past validation, and that belongs to the
@@ -774,6 +799,7 @@ impl Peer {
         &mut self,
         key_id: u8,
         data: &[u8],
+        outer_id: Option<PacketId>,
         now: Instant,
     ) -> io::Result<(PeerOutput, bool)> {
         let pkt = ControlPacket::parse(data)?;
@@ -838,6 +864,11 @@ impl Peer {
         let config = self.config.clone();
         let timers = self.timers;
         let session = self.session_mut(slot).expect("slot just resolved");
+        if let Some(id) = outer_id
+            && !session.control_replay.accept(id)
+        {
+            return Err(invalid("replayed control packet"));
+        }
         // The client asks for a new key (ssl.c key_state_soft_reset): only
         // once the current one is in use, and only for the next key id, so a
         // retransmission of the soft reset that started the current key is
@@ -904,7 +935,20 @@ impl Peer {
 
     /// Record in `out` whether the peer is authenticated once it is acted
     /// on (see [`PeerOutput::authenticated`]).
-    fn report(&self, mut out: PeerOutput) -> PeerOutput {
+    fn report(&mut self, mut out: PeerOutput) -> PeerOutput {
+        // All outgoing control packets pass here, including standalone
+        // ACKs, deferred-auth replies and retransmissions. Data packets
+        // (keepalives) already have their own protection.
+        if let Some(protection) = &self.protection {
+            for packet in &mut out.send {
+                if !matches!(
+                    Opcode::from_byte(packet[0]).0,
+                    Opcode::DATA_V1 | Opcode::DATA_V2
+                ) {
+                    *packet = protection.seal(packet, self.sent_control.next());
+                }
+            }
+        }
         // Mid-renegotiation the new key is not ready but the old one is.
         out.authenticated = !out.close
             && self.active.as_ref().is_some_and(|s| {
@@ -1113,6 +1157,7 @@ impl Peer {
 /// One TLS session with the client (OpenVPN's `tls_session`), named on the
 /// wire by the pair of session ids the two hard resets carry.
 struct Session {
+    control_replay: Replay,
     local_id: [u8; 8],
     remote_id: [u8; 8],
     /// The newest key: negotiating, or in use (OpenVPN's `KS_PRIMARY`).
@@ -1378,6 +1423,7 @@ impl Session {
 
     fn with_key(ks: KeyState, timers: PeerTimers) -> Session {
         Session {
+            control_replay: Replay::default(),
             local_id: ks.reliable.local_id,
             remote_id: ks.reliable.peer_id,
             primary: ks,

@@ -72,6 +72,9 @@ pub struct AdapterConfig {
     pub connector: Connector,
     /// Auth hook returning the per-peer IP config.
     pub on_auth: OnAuth,
+    /// Optional `tls-auth` or `tls-crypt` control channel protection. By
+    /// default no static key is required.
+    pub control_protection: Option<super::ControlProtection>,
     /// Most peers held at once; see [`ServerConfig::max_peers`].
     pub max_peers: usize,
     /// Most peers held at once that have not authenticated; see
@@ -104,6 +107,7 @@ pub struct AdapterConfig {
 
 setters! {
     AdapterConfig {
+        some control_protection: super::ControlProtection;
         set max_peers: usize;
         some max_unauthenticated_peers: usize;
         set max_unauthenticated_peers_per_source: usize;
@@ -131,6 +135,7 @@ impl AdapterConfig {
             listen_addr,
             connector,
             on_auth,
+            control_protection: None,
             max_peers: super::server::DEFAULT_MAX_PEERS,
             max_unauthenticated_peers: None,
             max_unauthenticated_peers_per_source:
@@ -258,6 +263,7 @@ impl Adapter {
                 });
         server_cfg.max_unauthenticated_peers = cfg.max_unauthenticated_peers;
         server_cfg.connect_freq = cfg.connect_freq;
+        server_cfg.control_protection = cfg.control_protection;
 
         let server = Server::new(server_cfg)?;
         *adapter.server.lock().unwrap() = Some(server);

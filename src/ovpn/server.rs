@@ -70,6 +70,9 @@ pub struct ServerConfig {
     pub listen_addr: SocketAddr,
     /// Authentication hook.
     pub on_auth: OnAuth,
+    /// Optional `tls-auth` or `tls-crypt` control channel protection. By
+    /// default no static key is required.
+    pub control_protection: Option<super::ControlProtection>,
     /// Decrypted-payload sink.
     pub on_data: OnData,
     /// Optional connect notification.
@@ -201,6 +204,7 @@ setters! {
     ServerConfig {
         some on_connect: OnConnect;
         some on_disconnect: OnDisconnect;
+        some control_protection: super::ControlProtection;
         set max_peers: usize;
         some max_unauthenticated_peers: usize;
         set max_unauthenticated_peers_per_source: usize;
@@ -226,6 +230,7 @@ impl ServerConfig {
             tls_config,
             listen_addr,
             on_auth,
+            control_protection: None,
             on_data,
             on_connect: None,
             on_disconnect: None,
@@ -719,6 +724,15 @@ impl Server {
     /// dropped.
     fn handle_stranger(&self, data: &[u8], src: SocketAddr) -> Option<Arc<PeerEntry>> {
         let now = crate::time::Instant::now();
+        // Reject unprotected or malformed packets before allocating a
+        // peer. The peer receives the original datagram to track replay.
+        let inner;
+        let data = if let Some(protection) = &self.cfg.control_protection {
+            inner = protection.open(data)?.0;
+            &inner[..]
+        } else {
+            data
+        };
         if Peer::is_session_start(data) {
             let reset = ControlPacket::parse(data).ok()?;
             if let Some(reply) = self.answer_reset(&reset, src, now)
@@ -762,7 +776,11 @@ impl Server {
         if !self.initial_limit.lock().unwrap().allow(source, now) {
             return None;
         }
-        Some(self.cookies.reply(reset, src, now))
+        let reply = self.cookies.reply(reset, src, now);
+        Some(match &self.cfg.control_protection {
+            Some(p) => p.seal(&reply, super::protection::PacketId::default().next()),
+            None => reply,
+        })
     }
 
     fn accept_tcp(&self, weak: &Weak<Server>, stream: TcpStream, addr: SocketAddr) {
@@ -1009,6 +1027,9 @@ impl Server {
         .with_timers(self.cfg.timers)
         // on_auth runs on an auth worker: see start_auth.
         .deferred_auth();
+        if let Some(protection) = &self.cfg.control_protection {
+            peer = peer.with_control_protection(protection.clone());
+        }
         if let Some((_, theirs)) = stateless {
             peer.open_after_stateless_reset(theirs).ok()?;
         }
@@ -1440,12 +1461,16 @@ fn tcp_conn(server: &Weak<Server>, stream: TcpStream, id: u64, addr: SocketAddr)
     let Some(first) = read_frame_by(&mut reader, deadline) else {
         return;
     };
-    if !Peer::is_session_start(&first) {
-        return;
-    }
     let Some(s) = live(server) else {
         return;
     };
+    let valid = match &s.cfg.control_protection {
+        Some(p) => p.is_session_start(&first),
+        None => Peer::is_session_start(&first),
+    };
+    if !valid {
+        return;
+    }
     // Only one connection holds an address and port at a time, so an entry
     // already there is left over from a dead one -- its thread not done
     // yet, say. Answering through its socket would reach nobody: this
@@ -1966,6 +1991,49 @@ mod tests {
         let mut d = vec![0u8; u16::from_be_bytes(len) as usize];
         s.read_exact(&mut d)?;
         Ok(d)
+    }
+
+    #[test]
+    fn protected_udp_and_tcp_admission() {
+        use crate::ovpn::protection::PacketId;
+        use crate::ovpn::{ControlProtection, StaticKey};
+        // Equal halves here allow a single test key for both directions.
+        let protection = ControlProtection::tls_crypt(StaticKey::from([0x47; 256]));
+        let server = server_configured(auth_ok(), |c| c.control_protection(protection.clone()));
+        let mut id = PacketId::default();
+        let udp = udp_client(&server);
+        let sid = *b"CLIENT01";
+        let reset = client_reset(sid);
+        udp.send(&reset).unwrap();
+        udp.send(&protection.seal(&reset, id.next())).unwrap();
+        let receive = || {
+            let mut buf = [0; 2048];
+            let len = udp.recv(&mut buf).unwrap();
+            let (inner, _) = protection.open(&buf[..len]).unwrap();
+            ControlPacket::parse(&inner).unwrap()
+        };
+        let response = receive();
+        assert_eq!(response.opcode, Opcode::CONTROL_HARD_RESET_SERVER_V2);
+        assert!(server.peers.read().unwrap().is_empty());
+        let ack = ControlPacket::new(Opcode::ACK_V1, 0, sid, response.session_id);
+        udp.send(&protection.seal(&ack.to_bytes(&[0]), id.next()))
+            .unwrap();
+        udp.send(&protection.seal(&reset, id.next())).unwrap();
+        assert_eq!(receive().opcode, Opcode::ACK_V1);
+        assert_eq!(server.peers.read().unwrap().len(), 1);
+
+        let mut rejected = tcp_client(&server);
+        tcp_send(&mut rejected, &reset);
+        assert_eq!(rejected.read(&mut [0; 1]).unwrap(), 0);
+        let mut tcp = tcp_client(&server);
+        tcp_send(&mut tcp, &protection.seal(&reset, id.next()));
+        let reply = tcp_recv(&mut tcp).unwrap();
+        let (inner, _) = protection.open(&reply).unwrap();
+        assert_eq!(
+            ControlPacket::parse(&inner).unwrap().opcode,
+            Opcode::CONTROL_HARD_RESET_SERVER_V2
+        );
+        server.close();
     }
 
     /// A TCP connection has to open with a hard reset; anything else closes
