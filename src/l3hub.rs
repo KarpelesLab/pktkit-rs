@@ -4,6 +4,7 @@ use crate::icmp::{self, RateLimiter};
 use crate::l2hub::DepthGuard;
 use crate::{Cleanup, HubCounters, HubStats, L3Device, L3Handler, Packet, Result};
 use index::{Index, PortTable};
+use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -12,6 +13,13 @@ use std::sync::{Arc, Mutex, RwLock};
 /// ceiling for a software router.
 const ICMP_RATE: u32 = 100;
 const ICMP_BURST: u32 = 50;
+
+thread_local! {
+    // A forwarder must leave its caller's packet intact. Keep just one
+    // bounded scratch buffer across all hubs on this thread. Taking the
+    // buffer out before sending lets a synchronous reply re-enter freely.
+    static FORWARD_BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
 
 struct Port {
     dev: Arc<dyn L3Device>,
@@ -349,17 +357,25 @@ impl L3Hub {
         // RFC 1812 §5.3.1 / RFC 8200 §3: a router decrements the TTL / hop
         // limit of what it forwards, and discards what reaches zero -- that
         // is what finally ends a routing loop.
-        let mut buf = pkt.to_vec();
-        let fwd = Packet::from_mut(&mut buf);
-        if !fwd.decrement_hop_limit() {
+        let ttl = pkt.hop_limit();
+        if ttl <= 1 {
             self.stats.record_dropped();
             self.time_exceeded(pkt, &ports.list[from]);
             return;
         }
+        // A device can still send from a thread-local destructor.
+        let mut buf = FORWARD_BUF.try_with(Cell::take).unwrap_or_default();
+        buf.extend_from_slice(pkt.as_bytes());
+        let fwd = Packet::from_mut(&mut buf);
+        fwd.set_hop_limit(ttl - 1);
         if self.stats.sent(out.dev.send(fwd)) {
             self.stats.record_forwarded(1);
         } else {
             self.stats.record_dropped();
+        }
+        if buf.capacity() <= crate::DEFAULT_MAX_BUF_CAPACITY {
+            buf.clear();
+            let _ = FORWARD_BUF.try_with(|slot| slot.set(buf));
         }
     }
 
@@ -1126,6 +1142,44 @@ mod tests {
         let (s, d) = (std::net::Ipv4Addr::from(src), std::net::Ipv4Addr::from(dst));
         let udp = crate::build::build_udp(s.into(), d.into(), 1, 2, b"x");
         crate::build::build_ipv4(s, d, crate::Protocol::UDP, ttl, &udp)
+    }
+
+    #[test]
+    fn reentrant_unicast_preserves_the_outer_packet_and_bounds_scratch_space() {
+        let hub = Arc::new(L3Hub::new());
+        let source = Arc::new(PipeL3::new("10.0.0.1/24".parse().unwrap()));
+        let first = Arc::new(PipeL3::new("10.0.0.2/24".parse().unwrap()));
+        let last = sink("10.0.0.3/24");
+        let _ports = [
+            hub.connect(source.clone()),
+            hub.connect(first.clone()),
+            hub.connect(last.clone()),
+        ];
+        let nested = source.clone();
+        first.set_handler(Arc::new(move |p| {
+            let before = p.to_vec();
+            assert_eq!(p.hop_limit(), 63);
+            let reply = udp4([10, 0, 0, 1], [10, 0, 0, 3], 5);
+            nested.inject(Packet::from_slice(&reply))?;
+            assert_eq!(p.as_bytes(), before);
+            Ok(())
+        }));
+        let outer = udp4([10, 0, 0, 1], [10, 0, 0, 2], 64);
+        source.inject(Packet::from_slice(&outer)).unwrap();
+        assert_eq!(Packet::from_slice(&outer).hop_limit(), 64);
+        assert_eq!(
+            Packet::from_slice(&last.inner.lock().unwrap()[0]).hop_limit(),
+            4
+        );
+        let buf = FORWARD_BUF.take();
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= outer.len());
+        FORWARD_BUF.set(buf);
+
+        let mut large = udp4([10, 0, 0, 1], [10, 0, 0, 3], 5);
+        large.resize(crate::DEFAULT_MAX_BUF_CAPACITY + 1, 0);
+        source.inject(Packet::from_slice(&large)).unwrap();
+        assert_eq!(FORWARD_BUF.take().capacity(), 0);
     }
 
     #[test]
