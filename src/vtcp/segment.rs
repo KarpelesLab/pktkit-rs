@@ -5,6 +5,15 @@ use std::io;
 
 use super::options::{self, TcpOption};
 
+/// Bytes an outgoing segment borrows from the send buffer. ECN has to
+/// distinguish a pure ACK, a first transmission and a retransmission.
+#[derive(Clone, Copy)]
+pub(super) enum Payload {
+    Empty,
+    New(usize),
+    Retransmit(usize),
+}
+
 /// TCP header flag bits, for [`Segment::flags`] and [`Segment::has_flag`].
 pub mod flags {
     /// No more data from the sender.
@@ -102,8 +111,15 @@ impl Segment {
     /// callers must compute the TCP checksum over IP pseudo-header + segment
     /// and patch bytes 16..18 of the result before transmission.
     pub fn marshal(&self) -> Vec<u8> {
+        self.marshal_with_payload(&self.payload)
+    }
+
+    /// Encode directly from the sender's retained bytes. The returned wire
+    /// image is independent of subsequent ACKs or buffer compaction.
+    pub(super) fn marshal_with_payload(&self, payload: &[u8]) -> Vec<u8> {
         let hdr_len = 20 + options::options_len(&self.options);
-        let mut out = vec![0u8; hdr_len + self.payload.len()];
+        let mut out = Vec::with_capacity(hdr_len + payload.len());
+        out.resize(hdr_len, 0);
         out[0..2].copy_from_slice(&self.src_port.to_be_bytes());
         out[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
         out[4..8].copy_from_slice(&self.seq.to_be_bytes());
@@ -116,9 +132,7 @@ impl Segment {
         // Straight into place: an intermediate buffer per segment cost
         // more than the rest of the header together.
         options::write_options(&self.options, &mut out[20..hdr_len]);
-        if !self.payload.is_empty() {
-            out[hdr_len..].copy_from_slice(&self.payload);
-        }
+        out.extend_from_slice(payload);
         out
     }
 

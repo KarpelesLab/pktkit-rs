@@ -35,7 +35,7 @@ use super::rate::RateSample;
 use super::recvbuf::RecvBuf;
 use super::rto::{DEFAULT_RTO, MAX_RTO, RtoState};
 use super::scoreboard::{DUP_THRESH, Delivery, Scoreboard, dsack_block, dsack_valid};
-use super::segment::{Segment, flags};
+use super::segment::{Payload, Segment, flags};
 use super::sendbuf::SendBuf;
 use super::seqspace::{
     seq_after, seq_after_eq, seq_before, seq_before_eq, seq_in_range, seq_in_range_inclusive,
@@ -1601,7 +1601,7 @@ impl Conn {
         self.tfo.request = Some(cookie.map_or_else(Vec::new, <[u8]>::to_vec));
 
         let opts = self.build_syn_options();
-        let payload = match cookie {
+        let syn_data = match cookie {
             Some(_) => {
                 let default = if self.is_ipv6() { 1220 } else { 536 };
                 let mss = mss
@@ -1609,9 +1609,9 @@ impl Conn {
                     .min(self.cfg.mss.max(1))
                     .min(self.path_mss);
                 let room = usize::from(mss).saturating_sub(options::options_len(&opts));
-                self.send_buf.as_ref().unwrap().peek_unsent(room).to_vec()
+                n.min(room)
             }
-            None => Vec::new(),
+            None => 0,
         };
         let (ecn, ae) = self.ecn.syn_flags(self.cfg.ecn);
         let syn = Segment {
@@ -1623,15 +1623,11 @@ impl Conn {
             ae,
             window: self.syn_window(),
             options: opts,
-            payload,
             ..Default::default()
         };
-        self.tfo.syn_data = syn.payload.len() as u32;
-        self.send_buf
-            .as_mut()
-            .unwrap()
-            .advance_sent(syn.payload.len());
-        self.queue_seg(syn);
+        self.tfo.syn_data = syn_data as u32;
+        self.queue_payload(syn, Payload::New(syn_data));
+        self.send_buf.as_mut().unwrap().advance_sent(syn_data);
         self.rto.start_timing(iss, self.now);
         self.start_rto();
         (n, self.take_outgoing())
@@ -2119,17 +2115,31 @@ impl Conn {
         self.rcv_wnd_bytes().min(65535) as u16
     }
 
-    fn queue_seg(&mut self, mut seg: Segment) {
-        let mut new_data =
-            !seg.payload.is_empty() && self.send_buf.as_ref().is_some_and(|s| s.nxt() == seg.seq);
-        if new_data && let Some(end) = self.syn_data_end {
+    fn queue_seg(&mut self, seg: Segment) {
+        self.queue_payload(seg, Payload::Empty);
+    }
+
+    fn queue_payload(&mut self, mut seg: Segment, mut payload: Payload) {
+        debug_assert!(seg.payload.is_empty());
+        let bytes = match payload {
+            Payload::Empty => &[][..],
+            Payload::New(n) => self.send_buf.as_ref().unwrap().peek_unsent(n),
+            Payload::Retransmit(n) => self.send_buf.as_ref().unwrap().data_at(seg.seq, n),
+        };
+        if bytes.is_empty() {
+            payload = Payload::Empty;
+        } else if let Payload::New(n) = payload
+            && let Some(end) = self.syn_data_end
+        {
+            // Fast Open data declined by the peer goes through the new
+            // data path again, but is a retransmission for classic ECN.
             if seq_before(seg.seq, end) {
-                new_data = false;
+                payload = Payload::Retransmit(n);
             } else {
                 self.syn_data_end = None;
             }
         }
-        let ip = self.ecn.mark(&mut seg, new_data);
+        let ip = self.ecn.mark(&mut seg, payload);
         self.outgoing_ecn.push(ip);
         if seg.has_flag(flags::ACK) && self.recv_buf.is_some() {
             // Whatever we send acknowledges everything received so far.
@@ -2152,7 +2162,7 @@ impl Conn {
             }
         }
         self.stats.segs_out += 1;
-        self.outgoing.push(seg.marshal());
+        self.outgoing.push(seg.marshal_with_payload(bytes));
     }
 
     /// Answer an out-of-window segment with the duplicate ACK RFC 9293
@@ -4268,15 +4278,15 @@ impl Conn {
         let rcv_nxt = self.recv_buf.as_ref().unwrap().nxt();
         let sb = self.send_buf.as_ref().unwrap();
         let una = sb.una();
-        let payload = if fin {
-            Vec::new()
+        let (payload, len) = if fin {
+            (Payload::Empty, 1)
         } else {
-            sb.data_at(seq, len as usize).to_vec()
+            let n = sb.data_at(seq, len as usize).len();
+            if n == 0 {
+                return;
+            }
+            (Payload::Retransmit(n), n as u32)
         };
-        if !fin && payload.is_empty() {
-            return;
-        }
-        let len = if fin { 1 } else { payload.len() as u32 };
         // Resending the probe settles it: lost, and to its size unless
         // something sent before it was lost too, which says congestion.
         if let Some(p) = self.mtu_probe.as_mut() {
@@ -4301,11 +4311,10 @@ impl Conn {
                 flags::ACK | flags::PSH
             },
             window: self.rcv_window(),
-            payload,
             ..Default::default()
         };
         self.add_options(&mut seg);
-        self.queue_seg(seg);
+        self.queue_payload(seg, payload);
         let tsval = self.ts_now();
         self.score.on_retransmit(seq, len, self.now, tsval);
         self.note_sent(len);
@@ -4365,11 +4374,12 @@ impl Conn {
 
     /// Send `n` bytes of new data as one segment carrying `opts`.
     fn send_new(&mut self, n: usize, opts: Vec<TcpOption>) {
-        let data = self.send_buf.as_ref().unwrap().peek_unsent(n).to_vec();
-        if data.is_empty() {
+        let sb = self.send_buf.as_ref().unwrap();
+        let len = n.min(sb.pending());
+        if len == 0 {
             return;
         }
-        let snd_nxt = self.send_buf.as_ref().unwrap().nxt();
+        let snd_nxt = sb.nxt();
         let rcv_nxt = self.recv_buf.as_ref().unwrap().nxt();
         let seg = Segment {
             src_port: self.cfg.local_port,
@@ -4378,12 +4388,10 @@ impl Conn {
             ack: rcv_nxt,
             flags: flags::ACK | flags::PSH,
             window: self.rcv_window(),
-            payload: data,
             options: opts,
             ..Default::default()
         };
-        let len = seg.payload.len();
-        self.queue_seg(seg);
+        self.queue_payload(seg, Payload::New(len));
         self.send_buf.as_mut().unwrap().advance_sent(len);
         let tsval = self.ts_now();
         self.score
@@ -5162,9 +5170,9 @@ impl Conn {
         let sb = self.send_buf.as_ref().unwrap();
         let first = sb.data_at(sb.una(), 1);
         let (seq, payload) = if first.is_empty() {
-            (sb.una().wrapping_sub(1), Vec::new())
+            (sb.una().wrapping_sub(1), Payload::Empty)
         } else {
-            (sb.una(), first.to_vec())
+            (sb.una(), Payload::Retransmit(1))
         };
         let rcv_nxt = self.recv_buf.as_ref().unwrap().nxt();
         let mut seg = Segment {
@@ -5174,11 +5182,10 @@ impl Conn {
             ack: rcv_nxt,
             flags: flags::ACK,
             window: self.rcv_window(),
-            payload,
             ..Default::default()
         };
         self.add_options(&mut seg);
-        self.queue_seg(seg);
+        self.queue_payload(seg, payload);
         self.persist_backoff = self.persist_backoff.saturating_mul(2);
         if self.persist_backoff > MAX_RTO {
             self.persist_backoff = MAX_RTO;

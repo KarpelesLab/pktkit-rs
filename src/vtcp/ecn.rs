@@ -25,7 +25,7 @@
 //! segment arrived with comes back through `Conn::handle_segment_ecn`.
 
 use super::options::get_sack_blocks;
-use super::segment::{Segment, flags};
+use super::segment::{Payload, Segment, flags};
 
 /// Whether a connection uses ECN (RFC 3168), and asks for it.
 ///
@@ -366,9 +366,9 @@ impl Ecn {
     }
 
     /// Put the ECN flags on `seg`, about to go out, and return the
-    /// codepoint it goes with. `new_data` if it carries data never sent
-    /// before.
-    pub fn mark(&mut self, seg: &mut Segment, new_data: bool) -> IpEcn {
+    /// codepoint it goes with. The payload is separate from the header
+    /// so it can stay in the send buffer until serialization.
+    pub(super) fn mark(&mut self, seg: &mut Segment, payload: Payload) -> IpEcn {
         if seg.has_flag(flags::SYN) || seg.has_flag(flags::RST) || !seg.has_flag(flags::ACK) {
             return IpEcn::NOT_ECT;
         }
@@ -380,6 +380,7 @@ impl Ecn {
         match self.fb {
             Feedback::Off => IpEcn::NOT_ECT,
             Feedback::Classic => {
+                let new_data = matches!(payload, Payload::New(_));
                 if self.demand_cwr {
                     seg.flags |= flags::ECE;
                 }
@@ -395,7 +396,7 @@ impl Ecn {
             Feedback::Accurate => {
                 let handshake = self.synack.filter(|&(_, irs1)| {
                     seg.ack == irs1
-                        && seg.payload.is_empty()
+                        && matches!(payload, Payload::Empty)
                         && !seg.has_flag(flags::FIN)
                         && get_sack_blocks(&seg.options).is_empty()
                 });
@@ -682,13 +683,18 @@ mod tests {
     fn handshake_ack_encoding() {
         let (mut client, mut server) = accurate_pair();
         let mut a = ack(1);
-        assert_eq!(client.mark(&mut a, false), IpEcn::ECT0);
+        assert_eq!(client.mark(&mut a, Payload::Empty), IpEcn::ECT0);
         assert_eq!(ace(&a), 0b010);
         server.on_handshake_ack(&a, 1);
         assert!(server.ect && server.respond);
+        // A header acknowledging only the SYN-ACK can also accompany
+        // buffered data. Its ACE field must then carry the count.
+        let mut b = ack(1);
+        client.mark(&mut b, Payload::New(10));
+        assert_eq!(ace(&b), CEP_INIT);
         // Later ACKs carry the count, 5.
         let mut b = ack(100);
-        client.mark(&mut b, false);
+        client.mark(&mut b, Payload::Empty);
         assert_eq!(ace(&b), CEP_INIT);
 
         let (_, mut server) = accurate_pair();
@@ -699,12 +705,12 @@ mod tests {
         let mut client = Ecn::default();
         client.on_synack(EcnMode::Accurate, &synack(0b010), IpEcn::CE, 1);
         let mut a = ack(1);
-        client.mark(&mut a, false);
+        client.mark(&mut a, Payload::Empty);
         assert_eq!(ace(&a), 0b110);
         let (_, mut server) = accurate_pair();
         server.on_handshake_ack(&a, 1);
         let mut b = ack(100);
-        client.mark(&mut b, false);
+        client.mark(&mut b, Payload::Empty);
         // The count went up by one, which the server expects.
         assert_eq!(server.on_ack(&b, true, 1000, 1000), None);
     }
@@ -724,7 +730,7 @@ mod tests {
         assert!(rx.take_ack_now());
         for _ in 0..3 {
             let mut a = ack(0);
-            assert_eq!(rx.mark(&mut a, false), IpEcn::NOT_ECT);
+            assert_eq!(rx.mark(&mut a, Payload::Empty), IpEcn::NOT_ECT);
             assert!(a.has_flag(flags::ECE));
             rx.on_receive(&data, IpEcn::ECT0);
         }
@@ -732,20 +738,20 @@ mod tests {
         cwr.flags |= flags::CWR;
         rx.on_receive(&cwr, IpEcn::ECT0);
         let mut a = ack(0);
-        rx.mark(&mut a, false);
+        rx.mark(&mut a, Payload::Empty);
         assert!(!a.has_flag(flags::ECE));
 
         let mut tx = Ecn::default();
         tx.on_synack(EcnMode::Classic, &synack(0b001), IpEcn::NOT_ECT, 1);
         tx.queue_cwr();
         let mut old = data.clone();
-        assert_eq!(tx.mark(&mut old, false), IpEcn::NOT_ECT);
+        assert_eq!(tx.mark(&mut old, Payload::Retransmit(100)), IpEcn::NOT_ECT);
         assert!(!old.has_flag(flags::CWR));
         let mut new = data.clone();
-        assert_eq!(tx.mark(&mut new, true), IpEcn::ECT0);
+        assert_eq!(tx.mark(&mut new, Payload::New(100)), IpEcn::ECT0);
         assert!(new.has_flag(flags::CWR));
         let mut next = data.clone();
-        tx.mark(&mut next, true);
+        tx.mark(&mut next, Payload::New(100));
         assert!(!next.has_flag(flags::CWR));
     }
 
@@ -766,7 +772,7 @@ mod tests {
             }
             client.on_receive(&data, IpEcn::ECT0);
             let mut a = ack(2 + round);
-            client.mark(&mut a, false);
+            client.mark(&mut a, Payload::Empty);
             // Few enough packets per ACK that the count cannot be
             // ambiguous: reported exactly.
             let got = server.on_ack(&a, true, (marks + 1) * 1000, 1000);
@@ -847,7 +853,7 @@ mod tests {
         assert!(!client.take_ack_now());
         client.on_receive(&data, IpEcn::CE);
         assert!(client.take_ack_now(), "change not ACKed");
-        client.mark(&mut ack(3), false);
+        client.mark(&mut ack(3), Payload::Empty);
         client.on_receive(&data, IpEcn::CE);
         assert!(!client.take_ack_now());
         client.on_receive(&data, IpEcn::CE);
