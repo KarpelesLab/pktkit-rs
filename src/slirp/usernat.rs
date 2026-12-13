@@ -158,7 +158,7 @@ fn shut_down() -> io::Error {
 /// The guest's error return from `send` does not reach a TCP client whose
 /// packets pass through a link: without the RST, a dial through a stack that
 /// has shut down would wait out the client's whole connect timeout.
-fn reset_for_closed(pkt: &[u8]) -> Option<Vec<u8>> {
+fn reset_for_closed(pkt: &[u8], df: bool) -> Option<Vec<u8>> {
     let port = |b: &[u8], i: usize| u16::from_be_bytes([b[i], b[i + 1]]);
     match pkt.first()? >> 4 {
         4 => {
@@ -175,7 +175,9 @@ fn reset_for_closed(pkt: &[u8]) -> Option<Vec<u8>> {
             let rst = build_rst_for_stray(tcp, port(tcp, 2), port(tcp, 0))?;
             let src = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
             let dst = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
-            Some(crate::slirp::packet::build_packet4(dst, src, &rst))
+            Some(crate::slirp::packet::build_packet4_with_df(
+                dst, src, &rst, df,
+            ))
         }
         6 => {
             if pkt.len() < 40 {
@@ -619,7 +621,9 @@ impl Stack {
     /// a guest is fragmented to fit it, and TCP connections opened from
     /// then on advertise, and send with, an MSS derived from it: the MTU
     /// less 40 bytes of IPv4 and TCP headers (60 over IPv6). Connections
-    /// already open keep their MSS; their segments are fragmented instead.
+    /// already open keep their MSS. Their oversized segments are fragmented
+    /// unless [`Tuning::ipv4_dont_fragment`] is set. With DF, oversized
+    /// segments are dropped and TCP relies on MTU probing to recover.
     ///
     /// A narrower hop further along, which answers with an ICMP
     /// Fragmentation Needed or Packet Too Big, lowers the path MTU of the
@@ -747,6 +751,10 @@ impl Stack {
         Ok(())
     }
 
+    fn tcp_df(inner: &Inner) -> bool {
+        inner.tuning.read().expect("poisoned").ipv4_dont_fragment
+    }
+
     /// The MSS a new TCP connection with a peer of the given family uses.
     fn mss(inner: &Inner, ipv6: bool) -> u16 {
         mss_for_mtu(inner.mtu.load(Ordering::Relaxed), ipv6)
@@ -770,7 +778,7 @@ impl Stack {
     /// entry point is `<Stack as L3Device>::send`.
     fn handle_packet(inner: &Arc<Inner>, ns: u64, pkt: &[u8]) -> Result<()> {
         if inner.closed.load(Ordering::Acquire) {
-            if let Some(rst) = reset_for_closed(pkt) {
+            if let Some(rst) = reset_for_closed(pkt, Self::tcp_df(inner)) {
                 let _ = Self::dispatch(inner, ns, &rst);
             }
             return Err(shut_down());
@@ -921,6 +929,7 @@ impl Stack {
             && let Some(mss) = listener.cookies().validate(&seg, dst.into(), src.into())
         {
             let endpoints = Endpoints::V4 {
+                dont_fragment: Self::tcp_df(inner),
                 local_ip: dst,
                 local_port: dst_port,
                 remote_ip: src,
@@ -942,7 +951,12 @@ impl Stack {
         // CLOSED-state path of RFC 9293 §3.10.7.1.
         if !opens_connection(flags) {
             if let Some(rst) = build_rst_for_stray(tcp, dst_port, src_port) {
-                let pkt = crate::slirp::packet::build_packet4(dst, src, &rst);
+                let pkt = crate::slirp::packet::build_packet4_with_df(
+                    dst,
+                    src,
+                    &rst,
+                    Self::tcp_df(inner),
+                );
                 return Self::dispatch(inner, ns, &pkt);
             }
             return Ok(());
@@ -957,7 +971,8 @@ impl Stack {
         ) else {
             let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
             let rst = build_refused_rst(src_port, dst_port, seq);
-            let pkt = crate::slirp::packet::build_packet4(dst, src, &rst);
+            let pkt =
+                crate::slirp::packet::build_packet4_with_df(dst, src, &rst, Self::tcp_df(inner));
             return Self::dispatch(inner, ns, &pkt);
         };
 
@@ -976,6 +991,7 @@ impl Stack {
 
         let sink = Self::sink(inner, ns);
         let endpoints = Endpoints::V4 {
+            dont_fragment: Self::tcp_df(inner),
             local_ip: dst,
             local_port: dst_port,
             remote_ip: src,
@@ -1059,6 +1075,7 @@ impl Stack {
             dst_port,
         };
         let endpoints = Endpoints::V4 {
+            dont_fragment: Self::tcp_df(inner),
             local_ip: dst,
             local_port: dst_port,
             remote_ip: src,
@@ -3971,6 +3988,22 @@ mod tests {
         assert_eq!(&buf[..2], b"hi");
     }
 
+    #[test]
+    fn ipv4_df_can_be_enabled_for_new_connections() {
+        let s = Stack::new();
+        let _l = s.listen("tcp", "10.0.0.1:80").unwrap();
+        let captured = capture(&s);
+        for (port, df) in [(10000, false), (10001, true)] {
+            s.set_tcp(Tuning::default().ipv4_dont_fragment(df));
+            L3Device::send(&*s, Packet::from_slice(&syn_to_80(port))).unwrap();
+            let reply = captured.lock().unwrap().pop().unwrap();
+            let pkt = Packet::from_slice(&reply);
+            assert_eq!(pkt.ipv4_dont_fragment(), df);
+            assert!(pkt.verify_ipv4_checksum());
+            assert_eq!(pkt.verify_transport_checksum(), Some(true));
+        }
+    }
+
     /// `Stack::set_tcp` reaches the connections opened from then on.
     #[test]
     fn tcp_settings_apply_to_new_connections() {
@@ -4529,6 +4562,7 @@ mod tests {
         .unwrap();
         let bridge = TcpOutConn::pending(
             Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: Ipv4Addr::new(1, 1, 1, 1),
                 local_port: 80,
                 remote_ip: Ipv4Addr::new(10, 0, 0, 5),
@@ -4831,6 +4865,7 @@ mod tests {
         let syn = Segment::parse(&client.connect()[0]).unwrap();
         let bridge = TcpOutConn::pending(
             Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: Ipv4Addr::new(1, 1, 1, 1),
                 local_port: 80,
                 remote_ip: Ipv4Addr::new(10, 0, 0, 5),

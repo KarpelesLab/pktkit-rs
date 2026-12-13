@@ -84,7 +84,7 @@ impl Client {
         let closed = conn.is_closed();
         let deadline = conn.next_deadline();
         let stack = &self.tcp;
-        let mut state = ConnState::new(key, conn, stack.sink.clone(), stack.alarm.clone(), None);
+        let mut state = ConnState::new(key, conn, stack, None);
         let cs = Arc::get_mut(&mut state).unwrap();
         cs.opened = r.get()?;
         *cs.time_wait_since.get_mut().unwrap() = r.get()?;

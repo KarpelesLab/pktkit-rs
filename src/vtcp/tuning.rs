@@ -7,8 +7,8 @@ use super::ecn::EcnMode;
 use super::plpmtud::MtuProbing;
 
 /// TCP settings for the connections a `vclient::Client` or a `slirp::Stack`
-/// opens and accepts. Each is the [`ConnConfig`] field of the same name,
-/// and defaults as it does.
+/// opens and accepts. TCP engine settings default to the corresponding
+/// [`ConnConfig`] fields. The driver applies IPv4 options when framing packets.
 ///
 /// Build one from `Tuning::default()` with the chainable setters:
 /// `Tuning::default().congestion(CongestionKind::Bbr).fast_open(true)`.
@@ -42,6 +42,11 @@ pub struct Tuning {
     /// Packetization Layer Path MTU Discovery ([`ConnConfig::mtu_probing`]).
     /// Once full-sized segments keep timing out, by default.
     pub mtu_probing: MtuProbing,
+    /// Set Don't Fragment on IPv4 TCP packets. Off by default so narrower
+    /// links can fragment a packet. Enable this to request ICMP Fragmentation
+    /// Needed feedback for path MTU discovery. If that feedback is lost,
+    /// [`Self::mtu_probing`] controls TCP's fallback. IPv6 and UDP are unchanged.
+    pub ipv4_dont_fragment: bool,
 }
 
 setters! {
@@ -53,6 +58,7 @@ setters! {
         set recv_buf_max: usize;
         set fast_open: bool;
         set mtu_probing: MtuProbing;
+        set ipv4_dont_fragment: bool;
     }
 }
 
@@ -71,6 +77,7 @@ impl Default for Tuning {
             recv_buf_max: c.recv_buf_max,
             fast_open: c.fast_open,
             mtu_probing: c.mtu_probing,
+            ipv4_dont_fragment: false,
         }
     }
 }

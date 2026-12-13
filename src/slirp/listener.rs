@@ -433,6 +433,7 @@ mod tests {
     fn dummy_state() -> Arc<ConnState> {
         ConnState::new(
             crate::slirp::tcp_stream::Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: Ipv4Addr::new(10, 0, 0, 1),
                 local_port: 80,
                 remote_ip: Ipv4Addr::new(10, 0, 0, 5),

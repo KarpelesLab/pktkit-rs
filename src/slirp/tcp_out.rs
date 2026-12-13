@@ -134,6 +134,7 @@ impl TcpOutConn {
                 local_port,
                 remote_ip,
                 remote_port,
+                ..
             } => (
                 SocketAddr::new(IpAddr::V4(local_ip), local_port),
                 SocketAddr::new(IpAddr::V4(remote_ip), remote_port),
@@ -692,6 +693,7 @@ mod tests {
         let syn = Segment::parse(&client.connect()[0]).unwrap();
         let bridge = TcpOutConn::pending(
             Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: "1.1.1.1".parse().unwrap(),
                 local_port: 80,
                 remote_ip: "10.0.0.5".parse().unwrap(),

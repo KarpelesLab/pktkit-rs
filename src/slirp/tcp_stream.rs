@@ -28,6 +28,7 @@ use std::time::Duration;
 #[derive(Copy, Clone, Debug)]
 pub(crate) enum Endpoints {
     V4 {
+        dont_fragment: bool,
         local_ip: Ipv4Addr,
         local_port: u16,
         remote_ip: Ipv4Addr,
@@ -62,8 +63,14 @@ impl Endpoints {
             Endpoints::V4 {
                 local_ip,
                 remote_ip,
+                dont_fragment,
                 ..
-            } => crate::slirp::packet::build_packet4(*local_ip, *remote_ip, seg),
+            } => crate::slirp::packet::build_packet4_with_df(
+                *local_ip,
+                *remote_ip,
+                seg,
+                *dont_fragment,
+            ),
             Endpoints::V6 {
                 local_ip,
                 remote_ip,
@@ -729,6 +736,7 @@ mod tests {
         let o = out.clone();
         let state = ConnState::new(
             Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: Ipv4Addr::new(10, 0, 0, 1),
                 local_port: 80,
                 remote_ip: Ipv4Addr::new(10, 0, 0, 5),
@@ -773,6 +781,7 @@ mod tests {
         let out: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let o = out.clone();
         let endpoints = Endpoints::V4 {
+            dont_fragment: false,
             local_ip: Ipv4Addr::new(10, 0, 0, 1),
             local_port: 80,
             remote_ip: Ipv4Addr::new(10, 0, 0, 5),
@@ -982,6 +991,7 @@ mod tests {
         let (p, t, w) = (peer.clone(), this.clone(), wire.clone());
         let state = ConnState::new(
             Endpoints::V4 {
+                dont_fragment: false,
                 local_ip: Ipv4Addr::new(10, 0, 0, 1),
                 local_port: 80,
                 remote_ip: Ipv4Addr::new(10, 0, 0, 5),

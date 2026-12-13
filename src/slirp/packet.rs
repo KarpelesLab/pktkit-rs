@@ -44,6 +44,9 @@ pub(crate) fn fit_link(pkt: Vec<u8>, mtu: usize) -> Vec<Vec<u8>> {
         return vec![pkt];
     }
     match pkt[0] >> 4 {
+        // A TCP connection opened before the MTU fell can still send
+        // larger segments. Respect DF and let TCP's MTU probing recover.
+        4 if pkt[9] == 6 && pkt[6] & 0x40 != 0 => Vec::new(),
         4 => {
             // The fragments need an ID of their own: an echo reply carries
             // its request's, which may be anything (0 after reassembly), and
@@ -92,7 +95,17 @@ fn fragment_ipv6(pkt: &[u8], mtu: usize) -> Vec<Vec<u8>> {
 
 /// Wrap a TCP segment in an IPv4 header (no Ethernet). Computes the IP and
 /// TCP checksums in-place. Returns the full packet bytes.
+#[cfg(test)]
 pub(crate) fn build_packet4(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, tcp_seg: &[u8]) -> Vec<u8> {
+    build_packet4_with_df(src_ip, dst_ip, tcp_seg, false)
+}
+
+pub(crate) fn build_packet4_with_df(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    tcp_seg: &[u8],
+    df: bool,
+) -> Vec<u8> {
     let ihl = 20usize;
     let total_len = ihl + tcp_seg.len();
 
@@ -103,13 +116,13 @@ pub(crate) fn build_packet4(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, tcp_seg: &[u8]) 
     ip[0] = (4 << 4) | 5;
     ip[1] = 0;
     ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
-    // DF stays clear, as vclient's does: a narrower hop downstream may then
-    // fragment the segment rather than rely on its Fragmentation Needed
-    // reaching us (which the stack does act on). That makes the datagram
-    // non-atomic: RFC 6864 §4.1 requires a distinct ID, or reassembly at the
-    // guest could splice fragments of two segments together.
-    ip[4..6].copy_from_slice(&(next_ip_id() as u16).to_be_bytes());
-    ip[6..8].copy_from_slice(&0u16.to_be_bytes());
+    if df {
+        ip[6] = 0x40;
+    } else {
+        // Distinct IDs prevent a receiver from splicing fragments of
+        // different segments together (RFC 6864 §4.1).
+        ip[4..6].copy_from_slice(&(next_ip_id() as u16).to_be_bytes());
+    }
     ip[8] = 64; // TTL
     ip[9] = 6; // TCP
     ip[10..12].copy_from_slice(&0u16.to_be_bytes());
@@ -258,6 +271,13 @@ mod tests {
         assert_eq!(&pkt[16..20], &dst.octets());
         // IP header checksum should verify to zero when re-summed.
         assert_eq!(ipv4_header_checksum(&pkt[..20]), 0);
+    }
+
+    #[test]
+    fn lowering_the_mtu_does_not_split_a_df_segment() {
+        let p = build_packet4_with_df(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, &[0; 800], true);
+        assert!(Packet::from_slice(&p).ipv4_dont_fragment());
+        assert!(fit_link(p, 576).is_empty());
     }
 
     /// A path narrower than the link fragments the stack's segments (DF is

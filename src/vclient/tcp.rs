@@ -70,6 +70,7 @@ pub(crate) struct ConnState {
     /// Notified whenever the connection's readable/writable/closed status may
     /// have changed (inbound data, state transition).
     signal: Condvar,
+    ipv4_dont_fragment: bool,
     /// Sink for fully-framed IP packets the engine wants to transmit.
     sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
     /// The stack's tick thread, woken when this connection's next timer
@@ -110,16 +111,16 @@ impl ConnState {
     fn new(
         key: ConnKey,
         conn: Conn,
-        sink: Arc<dyn Fn(&[u8]) + Send + Sync>,
-        alarm: Arc<Alarm>,
+        stack: &TcpStack,
         pending_accept: Option<PendingAccept>,
     ) -> Arc<ConnState> {
         Arc::new(ConnState {
             key,
             conn: Mutex::new(conn),
             signal: Condvar::new(),
-            sink,
-            alarm,
+            ipv4_dont_fragment: stack.tuning.ipv4_dont_fragment,
+            sink: stack.sink.clone(),
+            alarm: stack.alarm.clone(),
             outbox: Mutex::default(),
             connected: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -191,7 +192,12 @@ impl ConnState {
         let marks = conn.ecn_marks(&segments);
         let mut out = self.outbox.lock().unwrap();
         for (seg, ecn) in segments.iter().zip(marks) {
-            let mut pkt = wrap_segment(self.key.local_ip, self.key.remote, seg);
+            let mut pkt = wrap_segment(
+                self.key.local_ip,
+                self.key.remote,
+                seg,
+                self.ipv4_dont_fragment,
+            );
             if ecn != IpEcn::NOT_ECT {
                 crate::packet::set_ip_ecn(&mut pkt, ecn.0);
             }
@@ -1069,7 +1075,7 @@ impl TcpStack {
             remote: remote.ip(),
             remote_port: remote.port(),
         };
-        let state = ConnState::new(key, conn, self.sink.clone(), self.alarm.clone(), None);
+        let state = ConnState::new(key, conn, self, None);
         conns.insert(key, state.clone());
         drop(conns);
 
@@ -1362,7 +1368,12 @@ impl TcpStack {
                             .cookies
                             .generate_syn_ack(&seg, dst, src, self.mss_for(src));
                     *listener.cookie_sent.lock().unwrap() = Some(Instant::now());
-                    (self.sink)(&wrap_segment(dst, src, &synack.marshal()));
+                    (self.sink)(&wrap_segment(
+                        dst,
+                        src,
+                        &synack.marshal(),
+                        self.tuning.ipv4_dont_fragment,
+                    ));
                 }
                 return true;
             }
@@ -1423,7 +1434,12 @@ impl TcpStack {
                 ..Default::default()
             }
         };
-        (self.sink)(&wrap_segment(dst, src, &rst.marshal()));
+        (self.sink)(&wrap_segment(
+            dst,
+            src,
+            &rst.marshal(),
+            self.tuning.ipv4_dont_fragment,
+        ));
         true
     }
 
@@ -1440,13 +1456,7 @@ impl TcpStack {
     ) {
         let conn = Conn::new(self.passive_config(local_ip, remote, syn));
         let key = passive_key(local_ip, remote, syn);
-        let state = ConnState::new(
-            key,
-            conn,
-            self.sink.clone(),
-            self.alarm.clone(),
-            Some(pending),
-        );
+        let state = ConnState::new(key, conn, self, Some(pending));
         let mut conn = state.conn.lock().unwrap();
         if self.tuning.fast_open {
             // Fast Open data is the listener's to hold until accepted, as
@@ -1498,13 +1508,7 @@ impl TcpStack {
             listener,
             half_open: false,
         };
-        let state = ConnState::new(
-            key,
-            conn,
-            self.sink.clone(),
-            self.alarm.clone(),
-            Some(pending),
-        );
+        let state = ConnState::new(key, conn, self, Some(pending));
         // Data riding on the ACK counts against the listener's budget like
         // any other before the connection is accepted. Past it, the
         // handshake still completes, but the data, and a FIN after it, are
@@ -1550,13 +1554,7 @@ impl TcpStack {
         let mut conn = Conn::new(self.passive_config(local_ip, remote, ack));
         conn.accept_cookie_syn_received(ack, ack.ack.wrapping_sub(1), mss);
         let key = passive_key(local_ip, remote, ack);
-        let state = ConnState::new(
-            key,
-            conn,
-            self.sink.clone(),
-            self.alarm.clone(),
-            Some(pending),
-        );
+        let state = ConnState::new(key, conn, self, Some(pending));
         self.register(key, &state);
     }
 
@@ -1743,9 +1741,9 @@ fn passive_key(local_ip: IpAddr, remote: IpAddr, seg: &Segment) -> ConnKey {
 
 /// Wrap a marshaled TCP segment in an IPv4 or IPv6 header with a correct TCP
 /// checksum.
-fn wrap_segment(src: IpAddr, dst: IpAddr, seg: &[u8]) -> Vec<u8> {
+fn wrap_segment(src: IpAddr, dst: IpAddr, seg: &[u8], df: bool) -> Vec<u8> {
     match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => wrap_v4(s, d, seg),
+        (IpAddr::V4(s), IpAddr::V4(d)) => wrap_v4_with_df(s, d, seg, df),
         (IpAddr::V6(s), IpAddr::V6(d)) => wrap_v6(s, d, seg),
         // Mismatched families shouldn't happen for a single connection.
         _ => Vec::new(),
@@ -1758,12 +1756,21 @@ fn tcp_checksum(src: IpAddr, dst: IpAddr, seg: &[u8]) -> u16 {
     !checksum::combine_checksums(pseudo, body)
 }
 
+#[cfg(test)]
 fn wrap_v4(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8]) -> Vec<u8> {
+    wrap_v4_with_df(src, dst, seg, false)
+}
+
+fn wrap_v4_with_df(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8], df: bool) -> Vec<u8> {
     let total = 20 + seg.len();
     let mut ip = vec![0u8; total];
     ip[0] = 0x45;
     ip[2..4].copy_from_slice(&(total as u16).to_be_bytes());
-    ip[4..6].copy_from_slice(&super::next_ipv4_id().to_be_bytes());
+    if df {
+        ip[6] = 0x40;
+    } else {
+        ip[4..6].copy_from_slice(&super::next_ipv4_id().to_be_bytes());
+    }
     ip[8] = 64;
     ip[9] = Protocol::TCP.as_u8();
     ip[12..16].copy_from_slice(&src.octets());
@@ -1830,6 +1837,33 @@ pub(crate) fn pick_port(
 mod tests {
     use super::*;
     use crate::vtcp::segment::flags;
+
+    #[test]
+    fn ipv4_df_applies_to_dials_listeners_and_resets() {
+        for df in [false, true] {
+            let frames: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+            let sent = frames.clone();
+            let stack = TcpStack::with_config(
+                Arc::new(move |p| sent.lock().unwrap().push(p.to_vec())),
+                DEFAULT_MTU,
+                Tuning::default().ipv4_dont_fragment(df),
+            );
+            let _dial = stack
+                .start_dial(US.into(), SocketAddr::from((PEER, 443)))
+                .unwrap();
+            stack.handle_inbound(Packet::from_slice(&inbound(syn_from(4000))), US.into());
+            let _listener = stack.listen(own(US), 80).unwrap();
+            stack.handle_inbound(Packet::from_slice(&inbound(syn_from(4001))), US.into());
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 3);
+            for bytes in frames.iter() {
+                let pkt = Packet::from_slice(bytes);
+                assert_eq!(pkt.ipv4_dont_fragment(), df);
+                assert!(pkt.verify_ipv4_checksum());
+                assert_eq!(pkt.verify_transport_checksum(), Some(true));
+            }
+        }
+    }
 
     #[test]
     fn wrap_v4_has_valid_ip_checksum() {
@@ -1967,13 +2001,7 @@ mod tests {
             .unwrap();
         // A newer connection takes the 4-tuple over, as a SYN does one in
         // TIME-WAIT.
-        let new = ConnState::new(
-            old.key,
-            Conn::new(ConnConfig::default()),
-            stack.sink.clone(),
-            stack.alarm.clone(),
-            None,
-        );
+        let new = ConnState::new(old.key, Conn::new(ConnConfig::default()), &stack, None);
         stack.conns.lock().unwrap().insert(old.key, new.clone());
         stack.forget(&old);
         assert!(Arc::ptr_eq(&stack.conns.lock().unwrap()[&old.key], &new));

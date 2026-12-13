@@ -57,8 +57,8 @@ fn time_left(
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, what))
 }
 
-/// Identification for the IPv4 datagrams the client sends. They go out
-/// without DF, so they may be fragmented on the way, and the ID is what
+/// Identification for the IPv4 datagrams the client sends without DF.
+/// These may be fragmented on the way, and the ID is what
 /// tells one datagram's fragments from another's: it must differ between
 /// datagrams of one source, destination and protocol in flight together
 /// (RFC 6864 §4.1). One counter for every client covers that.
