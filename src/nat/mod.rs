@@ -19,9 +19,10 @@
 //! - [`UPnPHelper`] / [`UPnPConfig`], registered with
 //!   [`Nat::add_local_helper`]: SSDP discovery plus the IGD SOAP control
 //!   port, through which inside hosts add their own port forwards. The
-//!   control port is terminated with the in-tree `vtcp` engine and a minimal
-//!   one-shot HTTP/1.1 server; pipelined / chunked requests are not handled
-//!   (see `TODO(nat)` in `upnp.rs`).
+//!   control port uses `vtcp` and supports persistent HTTP/1.1 connections,
+//!   pipelining, and fixed-length or chunked request bodies. Each request
+//!   is limited to 64 KiB including headers, chunk framing and trailers.
+//!   Idle connections expire after 30 seconds.
 
 mod alg_ftp;
 mod alg_h323;

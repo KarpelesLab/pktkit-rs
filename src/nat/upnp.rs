@@ -18,15 +18,19 @@
 //! inside IP on the control port, [`UPnPHelper::handle_local`] mints a
 //! server-side `vtcp::Conn` (passive open via `accept_syn`), drives the
 //! handshake, accumulates the HTTP/1.1 request bytes off the established
-//! stream, and parses the request line + headers + Content-Length body. A GET
+//! stream, and parses fixed-length and chunked bodies. A GET
 //! of the SSDP `LOCATION` (`/rootDesc.xml`) returns the device description
 //! (`UPnPHelper::root_desc`), a GET of the service description it names
 //! returns that, and a POST to its control URL is a SOAP action handled as
 //! `UPnPHelper::soap` does; anything else draws a 404 or 405. The
-//! HTTP/1.1 response is written back over the connection, which then closes.
-//! This is a minimal embedded HTTP/1.1 server over a single vtcp connection:
-//! one request/response, then close. Outgoing segments are wrapped in IPv4 (with correct IP + TCP
-//! checksums) and injected onto the inside via [`Nat::send_inside_in`].
+//! HTTP/1.1 connection can be reused and pipelined. Replies are sent in
+//! request order and a request carrying `Connection: close` ends the exchange.
+//! Requests are limited to 64 KiB each including headers and chunk framing.
+//! Outgoing segments are wrapped in IPv4 and injected onto the inside
+//! via [`Nat::send_inside_in`].
+
+mod http;
+use http::{Framing, HttpRequest};
 
 use crate::nat::helper::{Helper, LocalHelper, PROTO_TCP, PROTO_UDP, PortForward};
 use crate::nat::nat::Nat;
@@ -172,10 +176,11 @@ struct CtrlConn {
     req: Vec<u8>,
     /// How far `req` has been parsed.
     framing: Framing,
-    /// Set once we have parsed a complete request and written the response, so
-    /// further inbound bytes on this connection are ignored (single
-    /// request/response per connection — the common UPnP control flow).
-    responded: bool,
+    /// At most one response waits for space in the TCP send buffer.
+    response: Vec<u8>,
+    written: usize,
+    /// Finish the current response, then send FIN and ignore later requests.
+    closing: bool,
     /// When the client last sent anything.
     last: Instant,
 }
@@ -385,7 +390,7 @@ EXT:\r\n\r\n",
     // ---- TCP control termination ---------------------------------------
 
     /// Terminate inbound TCP traffic destined for the inside IP on the control
-    /// port with a server-side [`vtcp::Conn`], run a one-shot HTTP/1.1 server
+    /// port with a server-side [`vtcp::Conn`], run an HTTP/1.1 server
     /// over it, and call [`Self::handle_soap`]. Returns `true` if the packet was
     /// addressed to the control port and consumed.
     fn handle_tcp(&self, nat: &Nat, ns: u64, pkt: &[u8], ihl: usize) -> bool {
@@ -418,7 +423,6 @@ EXT:\r\n\r\n",
 
         // Segments the engine wants to send back to the client (server->client).
         let mut outgoing: Vec<Vec<u8>> = Vec::new();
-        let mut remove = false;
         {
             let mut table = self.ctrl.lock().unwrap();
             let now = Instant::now();
@@ -465,7 +469,9 @@ EXT:\r\n\r\n",
                         client_ip,
                         req: Vec::new(),
                         framing: Framing::default(),
-                        responded: false,
+                        response: Vec::new(),
+                        written: 0,
+                        closing: false,
                         last: now,
                     },
                 );
@@ -489,60 +495,20 @@ EXT:\r\n\r\n",
                 outgoing.extend(cc.conn.handle_segment(&seg));
             }
 
-            // Once established, pull any decrypted bytes off the stream and try
-            // to satisfy a complete HTTP request.
-            if cc.conn.is_established() && !cc.responded {
-                let mut buf = [0u8; 2048];
-                loop {
-                    let n = cc.conn.read(&mut buf);
-                    if n == 0 {
-                        break;
-                    }
-                    if cc.req.len() + n > MAX_REQUEST_BYTES {
-                        // Oversized request: abort the connection.
-                        outgoing.extend(cc.conn.abort());
-                        remove = true;
-                        break;
-                    }
-                    cc.req.extend_from_slice(&buf[..n]);
-                }
-
-                match cc.framing.poll(&cc.req) {
-                    _ if remove => {}
-                    Ok(Some(req)) => {
-                        let resp = self.serve(nat, ns, &req, cc.client_ip, inside_ip);
-                        let (_, segs) = cc.conn.write(&resp);
-                        outgoing.extend(segs);
-                        // Single request/response per connection: half-close.
-                        outgoing.extend(cc.conn.close());
-                        cc.responded = true;
-                    }
-                    Ok(None) => {}
-                    Err(()) => {
-                        // A framing we cannot trust: there is no telling where
-                        // the body ends, so answering would be a guess.
-                        outgoing.extend(cc.conn.abort());
-                        remove = true;
-                    }
-                }
-                // TODO(nat): pipelined / multi-request HTTP over a single
-                // control connection is not handled — we serve exactly one
-                // request then close, which matches the common UPnP control
-                // flow (one AddPortMapping/DeletePortMapping/etc).
+            if cc.conn.is_established() && !cc.conn.is_closed() {
+                self.drive_http(cc, nat, ns, inside_ip, &mut outgoing);
+                // A read can open the TCP window even before a response is ready.
+                outgoing.extend(cc.conn.take_outgoing());
             }
 
-            // Reap fully-closed connections so the table does not grow.
             if cc.conn.is_closed() {
-                remove = true;
-            } else if let Some(at) = cc.conn.next_deadline() {
-                // The engine armed a timer: a retransmission of the reply,
-                // a delayed ACK. The NAT runs it when due.
-                nat.wake_helpers_at(at);
+                table.remove(&key);
+            } else {
+                // Keep the idle timeout armed even when an established
+                // persistent connection has no TCP timers pending.
+                let reap = cc.last + CTRL_IDLE_TIMEOUT;
+                nat.wake_helpers_at(cc.conn.next_deadline().map_or(reap, |at| at.min(reap)));
             }
-        }
-
-        if remove {
-            self.ctrl.lock().unwrap().remove(&key);
         }
 
         // Wrap each emitted segment in IPv4 (server->client) and inject inside.
@@ -551,6 +517,64 @@ EXT:\r\n\r\n",
             nat.send_inside_in(ns, Packet::from_slice(&ip));
         }
         true
+    }
+
+    /// Flush one response before processing another request. A slow reader
+    /// can fill the TCP window and leave a partial response pending. The next
+    /// ACK retries only the unsent tail, never the SOAP action.
+    fn drive_http(
+        &self,
+        cc: &mut CtrlConn,
+        nat: &Nat,
+        ns: u64,
+        inside_ip: Ipv4Addr,
+        outgoing: &mut Vec<Vec<u8>>,
+    ) {
+        let mut buf = [0u8; 2048];
+        loop {
+            if !cc.response.is_empty() {
+                let (n, segments) = cc.conn.write(&cc.response[cc.written..]);
+                outgoing.extend(segments);
+                cc.written += n;
+                if cc.written < cc.response.len() {
+                    return;
+                }
+                cc.response.clear();
+                cc.written = 0;
+                if cc.closing {
+                    outgoing.extend(cc.conn.close());
+                    return;
+                }
+            }
+            if cc.closing {
+                return;
+            }
+            match cc.framing.poll(&cc.req) {
+                Ok(Some(req)) => {
+                    // Only bytes from the last read can follow this request.
+                    cc.req.drain(..req.consumed);
+                    cc.closing = !req.keep_alive;
+                    cc.response = self.serve(nat, ns, &req, cc.client_ip, inside_ip);
+                }
+                Ok(None) => {
+                    let room = buf.len().min(MAX_REQUEST_BYTES - cc.req.len());
+                    let n = cc.conn.read(&mut buf[..room]);
+                    if n == 0 {
+                        if cc.conn.fin_received() {
+                            cc.closing = true;
+                            outgoing.extend(cc.conn.close());
+                        }
+                        return;
+                    }
+                    cc.req.extend_from_slice(&buf[..n]);
+                }
+                Err(()) => {
+                    // There is no safe boundary for a subsequent request.
+                    outgoing.extend(cc.conn.abort());
+                    return;
+                }
+            }
+        }
     }
 
     /// Run the control connections' due timers at `now`, sending what they
@@ -602,7 +626,7 @@ EXT:\r\n\r\n",
     ) -> Vec<u8> {
         let method = req.method.as_str();
         let get = method == "GET" || method == "HEAD";
-        let doc = |body: String| build_http_response(200, "OK", "", &body, method == "HEAD");
+        let doc = |body: String| req.response(200, "OK", "", &body);
         match request_path(&req.target) {
             ROOT_DESC_PATH if get => doc(self.root_desc(inside_ip)),
             SCPD_PATH if get => doc(wanip_scpd()),
@@ -614,15 +638,13 @@ EXT:\r\n\r\n",
                 } else {
                     (500, "Internal Server Error")
                 };
-                build_http_response(code, reason, "", &res.body, false)
+                req.response(code, reason, "", &res.body)
             }
             ROOT_DESC_PATH | SCPD_PATH => {
-                build_http_response(405, "Method Not Allowed", "Allow: GET, HEAD\r\n", "", false)
+                req.response(405, "Method Not Allowed", "Allow: GET, HEAD\r\n", "")
             }
-            CONTROL_PATH => {
-                build_http_response(405, "Method Not Allowed", "Allow: POST\r\n", "", false)
-            }
-            _ => build_http_response(404, "Not Found", "", "", false),
+            CONTROL_PATH => req.response(405, "Method Not Allowed", "Allow: POST\r\n", ""),
+            _ => req.response(404, "Not Found", "", ""),
         }
     }
 
@@ -1016,127 +1038,9 @@ fn wrap_tcp_v4(src: Ipv4Addr, dst: Ipv4Addr, seg: &[u8]) -> Vec<u8> {
     ip
 }
 
-/// A parsed HTTP/1.1 request: enough of one for the UPnP SOAP control flow.
-struct HttpRequest {
-    method: String,
-    /// The request target as sent (origin or absolute form).
-    target: String,
-    /// Value of the `SOAPAction` header (raw; `normalize_action` strips it).
-    soap_action: String,
-    /// The request body (Content-Length bytes).
-    body: Vec<u8>,
-}
-
-/// A request's line and headers, parsed.
-#[derive(Debug)]
-struct HttpHead {
-    method: String,
-    target: String,
-    soap_action: String,
-    content_length: usize,
-}
-
-/// How far a connection's buffered request has been parsed, so that each
-/// segment costs only its own bytes: the end of the header block is looked
-/// for from where the last look stopped, and once found the headers are
-/// parsed once and the body waited on by length. Rescanning the whole
-/// buffer per segment would let a client sending 64 KiB a few bytes at a
-/// time cost the NAT quadratic work.
-#[derive(Debug, Default)]
-struct Framing {
-    /// Bytes already searched for the end of the header block.
-    scanned: usize,
-    /// The headers, and where the body starts, once they are in.
-    head: Option<(HttpHead, usize)>,
-}
-
-impl Framing {
-    /// The request in `buf`, which only ever grows between calls, once it
-    /// is complete; see [`parse_http_request`].
-    fn poll(&mut self, buf: &[u8]) -> Result<Option<HttpRequest>, ()> {
-        if self.head.is_none() {
-            // The terminator may straddle what was searched and what came.
-            let from = self.scanned.saturating_sub(3);
-            let Some(at) = find_subslice(&buf[from..], b"\r\n\r\n") else {
-                self.scanned = buf.len();
-                return Ok(None);
-            };
-            let hdr_end = from + at;
-            self.head = Some((parse_http_head(&buf[..hdr_end])?, hdr_end + 4));
-        }
-        let Some((head, body_start)) = &self.head else {
-            return Ok(None);
-        };
-        let body_end = body_start + head.content_length;
-        if buf.len() < body_end {
-            return Ok(None); // body not fully buffered yet
-        }
-        let body = buf[*body_start..body_end].to_vec();
-        let (head, _) = self.head.take().expect("checked above");
-        Ok(Some(HttpRequest {
-            method: head.method,
-            target: head.target,
-            soap_action: head.soap_action,
-            body,
-        }))
-    }
-}
-
-/// Parse a buffered HTTP/1.1 request. Returns `Ok(None)` if the request is not
-/// yet complete (headers not terminated, or body shorter than
-/// `Content-Length`), and `Err` if its framing is invalid (RFC 9112 §6.3) or
-/// announces a body larger than we are willing to buffer.
-///
-/// This is a deliberately small, std-only parser for the single
-/// request/response UPnP control exchange: it reads the request line + headers,
-/// honours `Content-Length`, and pulls out the `SOAPAction` header. Anything
-/// beyond that (chunked transfer-encoding, pipelining, trailers) is left as
-/// `// TODO(nat)`.
 #[cfg(test)]
 fn parse_http_request(buf: &[u8]) -> Result<Option<HttpRequest>, ()> {
     Framing::default().poll(buf)
-}
-
-/// Parse a request's line and headers, `head` being the header block
-/// without its terminating blank line. `Err` as for
-/// [`parse_http_request`].
-fn parse_http_head(head: &[u8]) -> Result<HttpHead, ()> {
-    let head_str = String::from_utf8_lossy(head);
-    let mut lines = head_str.split("\r\n");
-    // Request line: METHOD SP target SP version.
-    let mut request_line = lines.next().unwrap_or("").split(' ');
-    let method = request_line.next().unwrap_or("").to_string();
-    let target = request_line.next().unwrap_or("").to_string();
-
-    let mut content_length: Option<usize> = None;
-    let mut soap_action = String::new();
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim();
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                // Bounded before any arithmetic: the value is attacker-chosen.
-                let len = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n <= MAX_REQUEST_BYTES)
-                    .ok_or(())?;
-                if content_length.is_some_and(|prev| prev != len) {
-                    return Err(());
-                }
-                content_length = Some(len);
-            } else if name.eq_ignore_ascii_case("soapaction") {
-                soap_action = value.to_string();
-            }
-            // TODO(nat): chunked Transfer-Encoding is not handled.
-        }
-    }
-    Ok(HttpHead {
-        method,
-        target,
-        soap_action,
-        content_length: content_length.unwrap_or(0),
-    })
 }
 
 /// The path of a request target, in origin form (`/x?q`) or absolute form
@@ -1147,32 +1051,6 @@ fn request_path(target: &str) -> &str {
         None => target,
     };
     path.split('?').next().unwrap_or(path)
-}
-
-/// Build an HTTP/1.1 response. `extra` holds further header lines, each
-/// ending in CRLF. A response to HEAD announces the body but leaves it out.
-fn build_http_response(code: u16, reason: &str, extra: &str, body: &str, head: bool) -> Vec<u8> {
-    let content_type = if body.is_empty() {
-        ""
-    } else {
-        "Content-Type: text/xml; charset=\"utf-8\"\r\n"
-    };
-    let mut out = format!(
-        "HTTP/1.1 {} {}\r\n\
-{}{}Content-Length: {}\r\n\
-Connection: close\r\n\
-Server: pktkit/1.0 UPnP/1.1\r\n\r\n",
-        code,
-        reason,
-        content_type,
-        extra,
-        body.len(),
-    )
-    .into_bytes();
-    if !head {
-        out.extend_from_slice(body.as_bytes());
-    }
-    out
 }
 
 /// The service description (SCPD) of WANIPConnection:1, trimmed to the
@@ -1938,7 +1816,7 @@ Content-Length: {len}\r\n\r\n",
         let ctrl = h.ctrl.lock().unwrap();
         let cc = ctrl.values().next().unwrap();
         assert!(cc.req.len() > MAX_REQUEST_BYTES - 200);
-        assert!(!cc.responded);
+        assert!(!cc.closing && cc.response.is_empty());
     }
 
     fn del_body(ext: u16, proto: &str) -> Vec<u8> {
@@ -2281,6 +2159,17 @@ MAN: \"ssdp:discover\"\r\nST: upnp:rootdevice\r\n\r\n";
         (server, port): (Ipv4Addr, u16),
         request: &[u8],
     ) -> Vec<u8> {
+        http_session(nat, inside, (client, cport), (server, port), &[request]).0
+    }
+
+    /// Send each request only after the previous exchange has gone quiet.
+    fn http_session(
+        nat: &Nat,
+        inside: &StdMutex<Vec<Vec<u8>>>,
+        (client, cport): (Ipv4Addr, u16),
+        (server, port): (Ipv4Addr, u16),
+        requests: &[&[u8]],
+    ) -> (Vec<u8>, bool) {
         use crate::vtcp::{Conn, ConnConfig};
         let mut conn = Conn::new(ConnConfig {
             local_addr: Some(SocketAddr::new(IpAddr::V4(client), cport)),
@@ -2290,37 +2179,40 @@ MAN: \"ssdp:discover\"\r\nST: upnp:rootdevice\r\n\r\n";
             ..Default::default()
         });
         let mut pending = conn.connect();
-        let mut sent = false;
         let mut got = Vec::new();
-        for _ in 0..64 {
-            for seg in pending.drain(..) {
-                let ip = wrap_tcp_v4(client, server, &seg);
-                nat.inside().send(crate::Packet::from_slice(&ip)).unwrap();
-            }
-            for pkt in std::mem::take(&mut *inside.lock().unwrap()) {
-                let ihl = (pkt[0] & 0x0F) as usize * 4;
-                let seg = Segment::parse(&pkt[ihl..]).unwrap();
-                pending.extend(conn.handle_segment(&seg));
-            }
-            let mut buf = [0u8; 4096];
-            loop {
-                let n = conn.read(&mut buf);
-                if n == 0 {
+        for request in requests {
+            let mut sent = false;
+            for _ in 0..64 {
+                for seg in pending.drain(..) {
+                    let ip = wrap_tcp_v4(client, server, &seg);
+                    nat.inside().send(crate::Packet::from_slice(&ip)).unwrap();
+                }
+                for pkt in std::mem::take(&mut *inside.lock().unwrap()) {
+                    let ihl = (pkt[0] & 0x0F) as usize * 4;
+                    let seg = Segment::parse(&pkt[ihl..]).unwrap();
+                    pending.extend(conn.handle_segment(&seg));
+                }
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = conn.read(&mut buf);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                pending.extend(conn.take_outgoing());
+                if conn.is_established() && !sent {
+                    let (n, segs) = conn.write(request);
+                    assert_eq!(n, request.len());
+                    pending.extend(segs);
+                    sent = true;
+                }
+                if sent && pending.is_empty() && inside.lock().unwrap().is_empty() {
                     break;
                 }
-                got.extend_from_slice(&buf[..n]);
-            }
-            if conn.is_established() && !sent {
-                let (n, segs) = conn.write(request);
-                assert_eq!(n, request.len());
-                pending.extend(segs);
-                sent = true;
-            }
-            if sent && pending.is_empty() && inside.lock().unwrap().is_empty() {
-                break;
             }
         }
-        got
+        (got, conn.fin_received())
     }
 
     fn header<'a>(msg: &'a str, name: &str) -> Option<&'a str> {
@@ -2333,6 +2225,97 @@ MAN: \"ssdp:discover\"\r\nST: upnp:rootdevice\r\n\r\n";
     fn body(resp: &[u8]) -> String {
         let at = find_subslice(resp, b"\r\n\r\n").unwrap() + 4;
         String::from_utf8_lossy(&resp[at..]).into_owned()
+    }
+
+    #[test]
+    fn persistent_control_connection_serves_sequential_requests() {
+        let (nat, inside, _outside) = wired();
+        let client = Ipv4Addr::new(10, 0, 0, 50);
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+        let (response, fin) = http_session(
+            &nat,
+            &inside,
+            (client, 41302),
+            (server, 5000),
+            &[
+                b"HEAD /rootDesc.xml HTTP/1.1\r\n\r\n",
+                b"GET /rootDesc.xml HTTP/1.1\r\nConnection: close\r\n\r\n",
+            ],
+        );
+        let text = std::str::from_utf8(&response).unwrap();
+        let (first, second) = text.split_once("\r\n\r\n").unwrap();
+        assert!(first.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(header(first, "Connection"), Some("keep-alive"));
+        assert!(second.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(header(second, "Connection"), Some("close"));
+        assert_eq!(
+            header(first, "Content-Length"),
+            header(second, "Content-Length")
+        );
+        assert!(second.contains("<device>"));
+        assert!(fin);
+    }
+
+    #[test]
+    fn pipelined_chunked_soap_runs_in_order_until_close() {
+        let (nat, inside, _outside) = wired();
+        let client = Ipv4Addr::new(10, 0, 0, 50);
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+        let add = add_body(8080, 80, "10.0.0.50", "TCP", 3600);
+        let mut request = format!(
+            "POST {CONTROL_PATH} HTTP/1.1\r\nSOAPAction: AddPortMapping\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ).into_bytes();
+        for part in add.chunks(37) {
+            request.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            request.extend_from_slice(part);
+            request.extend_from_slice(b"\r\n");
+        }
+        request.extend_from_slice(b"0\r\nX-End: true\r\n\r\n");
+        let add_request = request.clone();
+        let delete = del_body(8080, "TCP");
+        request.extend_from_slice(format!(
+            "POST {CONTROL_PATH} HTTP/1.1\r\nSOAPAction: DeletePortMapping\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            delete.len()
+        ).as_bytes());
+        request.extend_from_slice(&delete);
+        request.extend_from_slice(&add_request); // after Connection: close
+        let response = http_through_nat(&nat, &inside, (client, 41300), (server, 5000), &request);
+        let text = std::str::from_utf8(&response).unwrap();
+        let replies: Vec<_> = text.split("HTTP/1.1 200 OK").skip(1).collect();
+        assert_eq!(replies.len(), 2, "{text}");
+        assert!(replies[0].contains("AddPortMappingResponse"));
+        assert!(replies[0].contains("Connection: keep-alive"));
+        assert!(replies[1].contains("DeletePortMappingResponse"));
+        assert!(replies[1].contains("Connection: close"));
+        assert!(nat.list_port_forwards().is_empty());
+    }
+
+    #[test]
+    fn pipelined_replies_resume_after_filling_the_tcp_send_buffer() {
+        let (nat, inside, _outside) = wired();
+        let client = Ipv4Addr::new(10, 0, 0, 50);
+        let server = Ipv4Addr::new(10, 0, 0, 1);
+        let document = wanip_scpd();
+        let count = MAX_REQUEST_BYTES / document.len() + 3;
+        let mut requests = format!("GET {SCPD_PATH} HTTP/1.1\r\n\r\n").repeat(count);
+        requests.push_str("GET /elsewhere HTTP/1.1\r\nConnection: close\r\n\r\n");
+        let response = http_through_nat(
+            &nat,
+            &inside,
+            (client, 41301),
+            (server, 5000),
+            requests.as_bytes(),
+        );
+        let text = std::str::from_utf8(&response).unwrap();
+        assert_eq!(
+            text.matches(&document).count(),
+            count,
+            "received {} bytes",
+            text.len()
+        );
+        assert_eq!(text.matches("HTTP/1.1 200 OK").count(), count);
+        assert_eq!(text.matches("HTTP/1.1 404 Not Found").count(), 1);
+        assert!(text.ends_with("\r\n\r\n"));
     }
 
     /// Split `http://host:port/path` into its parts.
