@@ -739,8 +739,9 @@ struct Assoc {
     /// where replies go, and the only source taken after.
     client: Mutex<Option<SocketAddr>>,
     /// The outbound sockets, IPv4's then IPv6's, each opened when the
-    /// client first sends to that family. One for every destination, so
-    /// that all see the same source port, as from the client's own socket.
+    /// client first sends to that family, or both the same dual-stack
+    /// socket. One for every destination, so that all see the same source
+    /// port, as from the client's own socket.
     out: Mutex<[Option<Arc<dyn DatagramSocket>>; 2]>,
     /// The endpoints the client has sent to, and when it last did. Replies
     /// from anyone else are dropped, as a NAT with address and port
@@ -840,16 +841,34 @@ impl Assoc {
     /// first use. Only the relay thread calls this.
     fn outbound(self: &Arc<Self>, v6: bool) -> Option<Arc<dyn DatagramSocket>> {
         let mut out = self.out.lock().unwrap();
-        let slot = &mut out[usize::from(v6)];
-        if let Some(s) = slot {
+        if let Some(s) = &out[usize::from(v6)] {
             return Some(s.clone());
+        }
+        // On the association's first datagram, one socket for both
+        // families if the dialer has one, so that a peer reached over IPv4
+        // and over IPv6 sees one source port.
+        if out.iter().all(Option::is_none)
+            && let Some(sock) = self.inner.dialer.bind_udp_dual()
+        {
+            let sock = self.start_reader(Arc::from(sock))?;
+            *out = [Some(sock.clone()), Some(sock.clone())];
+            return Some(sock);
         }
         let any: IpAddr = if v6 {
             Ipv6Addr::UNSPECIFIED.into()
         } else {
             Ipv4Addr::UNSPECIFIED.into()
         };
-        let sock: Arc<dyn DatagramSocket> = Arc::from(self.inner.dialer.bind_udp(any).ok()?);
+        let sock = self.start_reader(Arc::from(self.inner.dialer.bind_udp(any).ok()?))?;
+        out[usize::from(v6)] = Some(sock.clone());
+        Some(sock)
+    }
+
+    /// Start the thread passing `sock`'s replies to the client.
+    fn start_reader(
+        self: &Arc<Self>,
+        sock: Arc<dyn DatagramSocket>,
+    ) -> Option<Arc<dyn DatagramSocket>> {
         sock.set_read_timeout(Some(POLL)).ok()?;
         let reader = {
             let (assoc, sock) = (self.clone(), sock.clone());
@@ -859,7 +878,6 @@ impl Assoc {
                 .ok()?
         };
         self.readers.lock().unwrap().push(reader);
-        *slot = Some(sock.clone());
         Some(sock)
     }
 

@@ -22,10 +22,13 @@ Supported:
   given to [`ServerConfig::auth`]. CONNECT and UDP ASSOCIATE; BIND is
   answered with \"command not supported\".
 
-A UDP association relays through one outbound socket per address family
-from [`Dialer::bind_udp`], as a real SOCKS server does: every destination
-sees the same source port, which DNS, QUIC, STUN and games expect. Replies
-are passed back only from the endpoints the client has sent to.
+A UDP association relays through one outbound socket, as a real SOCKS
+server does: every destination sees the same source port, which DNS, QUIC,
+STUN and games expect. The socket serves both address families when the
+dialer offers one from [`Dialer::bind_udp_dual`] (`vclient::Client` always
+does; [`HostDialer`] where the OS allows it), and is otherwise one per
+family from [`Dialer::bind_udp`]. Replies are passed back only from the
+endpoints the client has sent to, an IPv4 sender always as an IPv4 address.
 "
 )]
 #![cfg_attr(

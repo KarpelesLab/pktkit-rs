@@ -2,7 +2,10 @@
 
 use crate::Result;
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV6, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 use std::time::Duration;
 
 /// A connected byte stream the proxy pipes to and from.
@@ -55,6 +58,19 @@ pub trait Dialer: Send + Sync {
     /// socket per family for each UDP association. A socket that can reach
     /// both families may be returned for either.
     fn bind_udp(&self, local: IpAddr) -> Result<Box<dyn DatagramSocket>>;
+    /// Open one unconnected UDP socket that sends to and receives from both
+    /// families, on a port of the dialer's choosing, or `None` if the
+    /// dialer cannot (the default).
+    ///
+    /// The proxy asks for one when a UDP association first sends, so that
+    /// destinations reached over IPv4 and over IPv6 see the same source
+    /// port; on `None` it falls back to [`bind_udp`](Self::bind_udp), one
+    /// socket per family. The socket must accept plain IPv4 destinations
+    /// in [`send_to`](DatagramSocket::send_to); senders it reports may be
+    /// IPv4-mapped IPv6 addresses, which the proxy turns back into IPv4.
+    fn bind_udp_dual(&self) -> Option<Box<dyn DatagramSocket>> {
+        None
+    }
 }
 
 impl Stream for TcpStream {
@@ -94,6 +110,17 @@ impl DatagramSocket for UdpSocket {
 }
 
 /// Dials with the host's own sockets and resolver: a plain SOCKS server.
+///
+/// [`bind_udp_dual`](Dialer::bind_udp_dual) binds `[::]:0` and keeps the
+/// socket only if the OS lets it reach IPv4 too, which std cannot ask for
+/// (it has no setter for `IPV6_V6ONLY`), so it rests on the platform's
+/// default:
+///
+/// - Linux: dual-stack, unless `net.ipv6.bindv6only` is 1 or IPv6 is off.
+/// - macOS: dual-stack (`net.inet6.ip6.v6only` is 0 by default).
+/// - Windows, FreeBSD and OpenBSD: IPv6-only sockets, so a UDP association
+///   uses one socket per family and shows IPv4 and IPv6 destinations
+///   different source ports.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostDialer;
 
@@ -110,6 +137,69 @@ impl Dialer for HostDialer {
 
     fn bind_udp(&self, local: IpAddr) -> Result<Box<dyn DatagramSocket>> {
         Ok(Box::new(UdpSocket::bind((local, 0))?))
+    }
+
+    fn bind_udp_dual(&self) -> Option<Box<dyn DatagramSocket>> {
+        Some(Box::new(DualStackUdp::bind()?))
+    }
+}
+
+/// An IPv6 socket at `[::]` that the OS also lets reach IPv4, through
+/// IPv4-mapped addresses: it speaks plain IPv4 addresses to its user.
+#[derive(Debug)]
+struct DualStackUdp(UdpSocket);
+
+impl DualStackUdp {
+    /// How long the probe may take to come back over loopback.
+    const PROBE_WAIT: Duration = Duration::from_millis(100);
+
+    fn bind() -> Option<Self> {
+        let s = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+        // An IPv6-only socket refuses a mapped destination outright; a
+        // dual-stack one delivers this to itself over IPv4 loopback. The
+        // OS default is all std lets us go by, so it is tested rather than
+        // assumed.
+        let port = s.local_addr().ok()?.port();
+        let me = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        let probe = b"pktkit-socks-dual-stack-probe";
+        s.send_to(probe, to_v6(me)).ok()?;
+        s.set_read_timeout(Some(Self::PROBE_WAIT)).ok()?;
+        let mut buf = [0u8; 64];
+        // Nobody else knows the port yet, so the first datagram is ours;
+        // drained here, it never reaches the association's reader.
+        let (n, from) = s.recv_from(&mut buf).ok()?;
+        if &buf[..n] != probe || canonical(from) != me {
+            return None;
+        }
+        s.set_read_timeout(None).ok()?;
+        Some(Self(s))
+    }
+}
+
+fn to_v6(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V4(v4) => SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0).into(),
+        v6 => v6,
+    }
+}
+
+fn canonical(a: SocketAddr) -> SocketAddr {
+    SocketAddr::new(a.ip().to_canonical(), a.port())
+}
+
+impl DatagramSocket for DualStackUdp {
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
+        self.0.send_to(buf, to_v6(addr))
+    }
+    fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        let (n, from) = self.0.recv_from(buf)?;
+        Ok((n, canonical(from)))
+    }
+    fn set_read_timeout(&self, t: Option<Duration>) -> Result<()> {
+        self.0.set_read_timeout(t)
+    }
+    fn local_addr(&self) -> Result<SocketAddr> {
+        self.0.local_addr()
     }
 }
 
@@ -198,6 +288,11 @@ mod virt {
                 ));
             }
             Ok(Box::new(Client::bind_udp(self, 0)?))
+        }
+        /// Always available: the client's socket serves both families from
+        /// one port.
+        fn bind_udp_dual(&self) -> Option<Box<dyn DatagramSocket>> {
+            Some(Box::new(Client::bind_udp(self, 0).ok()?))
         }
     }
 }
