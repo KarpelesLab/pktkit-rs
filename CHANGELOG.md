@@ -60,7 +60,10 @@ semantic versioning once it reaches 1.0.
   Echo keepalives, Protocol-/Code-Reject), PAP, CHAP-MD5 and MS-CHAPv2 client
   authentication (with authenticator-response verification and the RFC 2759
   known-answer test), and IPCP with address assignment and RFC 1877 DNS
-  servers. `ppp::mschap` also exposes the RFC 3079 MPPE key derivation:
+  servers. If the peer terminates IPCP alone, leaving LCP up, IPCP
+  negotiates again (once per Terminate) instead of the link closing;
+  `on_down` reports the outage and `on_up` the renewed link.
+  `ppp::mschap` also exposes the RFC 3079 MPPE key derivation:
   the master key, the send and receive start keys for an explicit
   client or server `Role`, and the 40/56/128-bit initial session keys,
   checked against every RFC 3079 sample.
@@ -111,6 +114,17 @@ semantic versioning once it reaches 1.0.
   tear-down cascades both ways (PPP finishing closes L2TP, then deletes the
   IPsec SA; IPsec or L2TP going down tells PPP its lower layer is gone).
   `l2tp::IpsecTransport` carries L2TP inside an `ipsec::Client`'s ESP SA.
+- `l2tp::Vpn` runs its `on_up`/`on_down` callbacks on its background
+  thread, one at a time, each `on_up` paired with one `on_down`.
+  `disconnect` (and `L3Device::close`) from a callback returns at once and
+  the tear-down follows when the callback returns; dropping the last `Arc`
+  there is safe too. From anywhere else, `disconnect` waits for the last
+  `on_down`, and no callback runs after it returns; it also cuts short a
+  tunnel still being set up instead of waiting out `connect_timeout`.
+  `wait_up`/`connect` fail at once after `disconnect`, and from a callback.
+- `VpnConfig::ipcp_grace` (default 10 s): IPCP closing on its own is
+  reported through `on_down` at once; if it is not back within the grace
+  period, the VPN tears down and reconnects with backoff.
 - `nat::Nat::set_outside_addr` changes the outside address at run time,
   dropping the mappings made under the old one; `outside_addr()` is `None`
   while it is `0.0.0.0`, and nothing is translated out until it is set.

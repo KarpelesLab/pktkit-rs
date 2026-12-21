@@ -51,6 +51,11 @@ struct PppPeer {
     lcp_req_sent: bool,
     acked_client: bool,
     acked_by_client: bool,
+    /// We terminated IPCP and have not negotiated it again.
+    ipcp_terminated: bool,
+    /// Answer IPCP Configure-Requests after a terminate with
+    /// Terminate-Ack, as a peer whose IPCP stays closed does.
+    refuse_ipcp: bool,
     /// Every control packet received, as (protocol, code).
     log: Vec<(u16, u8)>,
 }
@@ -64,8 +69,28 @@ impl PppPeer {
             lcp_req_sent: false,
             acked_client: false,
             acked_by_client: false,
+            ipcp_terminated: false,
+            refuse_ipcp: false,
             log: Vec::new(),
         }
+    }
+
+    /// A new call: the link starts over, the knobs and log stay.
+    fn reset(&mut self) {
+        let log = std::mem::take(&mut self.log);
+        let refuse_ipcp = self.refuse_ipcp;
+        *self = PppPeer {
+            log,
+            refuse_ipcp,
+            ..PppPeer::new()
+        };
+    }
+
+    fn ipcp_req(&mut self) -> Vec<u8> {
+        let id = self.next_id();
+        let mut o = vec![3, 6];
+        o.extend_from_slice(&PEER_ADDR.octets());
+        ppp_frame(IPCP, &ctl(1, id, &o))
     }
 
     fn next_id(&mut self) -> u8 {
@@ -124,15 +149,19 @@ impl PppPeer {
                 let pw = &data[2 + ulen..2 + ulen + plen];
                 if user == self.user.as_bytes() && pw == self.password.as_bytes() {
                     r.push(ppp_frame(PAP, &ctl(2, id, &[0])));
-                    let id = self.next_id();
-                    let mut o = vec![3, 6];
-                    o.extend_from_slice(&PEER_ADDR.octets());
-                    r.push(ppp_frame(IPCP, &ctl(1, id, &o)));
+                    r.push(self.ipcp_req());
                 } else {
                     r.push(ppp_frame(PAP, &ctl(3, id, b"\x03bad")));
                 }
             }
+            (IPCP, 1) if self.ipcp_terminated && self.refuse_ipcp => {
+                r.push(ppp_frame(IPCP, &ctl(6, id, &[])));
+            }
             (IPCP, 1) => {
+                if std::mem::take(&mut self.ipcp_terminated) {
+                    // The client asks again: we negotiate too.
+                    r.push(self.ipcp_req());
+                }
                 let (mut nak, mut rej) = (Vec::new(), Vec::new());
                 let mut o = data;
                 while o.len() >= 2 && o[1] >= 2 && o.len() >= o[1] as usize {
@@ -243,6 +272,12 @@ impl Lns {
             return (out, ip);
         };
         let (ns, _) = h.seq.expect("control messages are sequenced");
+        if t == msg::SCCRQ && ns == 0 && c.assigned_tunnel_id != Some(self.client_tid) {
+            // A new tunnel, not a retransmission: start over.
+            self.ns = 0;
+            self.nr = 0;
+            self.ppp.reset();
+        }
         if ns != self.nr {
             // A retransmission: acknowledge again.
             out.push(self.zlb());
@@ -328,6 +363,17 @@ impl Server {
 
     fn stopccn(&self) {
         let d = self.lns.lock().unwrap().stopccn();
+        self.send_client(&[d]);
+    }
+
+    /// The PPP peer closes IPCP, leaving LCP up.
+    fn ipcp_terminate(&self) {
+        let d = {
+            let mut l = self.lns.lock().unwrap();
+            l.ppp.ipcp_terminated = true;
+            let id = l.ppp.next_id();
+            l.data(&ppp_frame(IPCP, &ctl(5, id, &[])))
+        };
         self.send_client(&[d]);
     }
 
@@ -553,6 +599,253 @@ fn unreachable_server_backs_off_and_close_interrupts() {
     assert!(t0.elapsed() < Duration::from_secs(5));
     assert_eq!(vpn.state(), VpnState::Closed);
     assert!(vpn.start().is_err());
+}
+
+/// Counts of the callbacks a VPN ran, and the reasons it went down.
+#[derive(Clone, Default)]
+struct Calls {
+    ups: Arc<std::sync::atomic::AtomicUsize>,
+    downs: Arc<Mutex<Vec<String>>>,
+}
+
+impl Calls {
+    fn watch(vpn: &Vpn) -> Calls {
+        let c = Calls::default();
+        let ups = c.ups.clone();
+        vpn.on_up(move |_| {
+            ups.fetch_add(1, Ordering::SeqCst);
+        });
+        let downs = c.downs.clone();
+        vpn.on_down(move |why| downs.lock().unwrap().push(why.to_string()));
+        c
+    }
+
+    fn ups(&self) -> usize {
+        self.ups.load(Ordering::SeqCst)
+    }
+
+    fn downs(&self) -> usize {
+        self.downs.lock().unwrap().len()
+    }
+}
+
+/// The background thread is gone once it has let go of its `Arc`.
+fn wait_supervisor_gone(vpn: &Arc<Vpn>) {
+    wait_until(Duration::from_secs(1), "supervisor exit", || {
+        Arc::strong_count(vpn) == 1
+    });
+}
+
+fn fast_ppp(cfg: VpnConfig) -> VpnConfig {
+    cfg.ppp(PppConfig::new("alice", "s3cret").restart_timer(Duration::from_millis(100)))
+}
+
+#[test]
+fn ipcp_terminated_alone_comes_back_on_the_same_tunnel() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(fast_ppp(plain_config(udp.addr)));
+    let calls = Calls::watch(&vpn);
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let tunnel = vpn.l2tp().unwrap();
+
+    srv.ipcp_terminate();
+    // Down at once, so that users drop the old address...
+    wait_until(Duration::from_secs(2), "down", || calls.downs() == 1);
+    assert!(calls.downs.lock().unwrap()[0].contains("IPCP"));
+    // ...and up again once PPP has renegotiated IPCP, LCP and the tunnel
+    // untouched.
+    wait_until(Duration::from_secs(5), "back up", || calls.ups() == 2);
+    assert_eq!(vpn.state(), VpnState::Up);
+    assert!(Arc::ptr_eq(&tunnel, &vpn.l2tp().unwrap()));
+    assert!(!srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
+    assert_eq!(vpn.link_info().unwrap().local, ASSIGNED);
+    vpn.disconnect();
+    assert_eq!((calls.ups(), calls.downs()), (2, 2));
+}
+
+#[test]
+fn ipcp_down_past_the_grace_period_reconnects() {
+    let srv = Server::new();
+    srv.lns.lock().unwrap().ppp.refuse_ipcp = true;
+    let udp = UdpServer::start(srv.clone());
+    let cfg = fast_ppp(plain_config(udp.addr)).ipcp_grace(Duration::from_millis(300));
+    let vpn = Vpn::new(cfg);
+    let calls = Calls::watch(&vpn);
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let first = vpn.l2tp().unwrap();
+
+    let t0 = std::time::Instant::now();
+    srv.ipcp_terminate();
+    wait_until(Duration::from_secs(2), "down", || calls.downs() == 1);
+    wait_until(Duration::from_secs(10), "reconnected", || calls.ups() == 2);
+    // The grace period, not PPP giving up on IPCP (10 tries of 100 ms).
+    assert!(t0.elapsed() >= Duration::from_millis(300));
+    assert!(!Arc::ptr_eq(&first, &vpn.l2tp().unwrap()));
+    assert_eq!(first.state(), L2tpState::Closed);
+    // PPP was still up: it got a goodbye before the tunnel went.
+    assert!(srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
+    assert!(
+        vpn.last_error().unwrap().contains("IPCP down"),
+        "{:?} {:?} {:?} {:?}",
+        vpn.last_error(),
+        calls.downs.lock().unwrap(),
+        t0.elapsed(),
+        srv.ppp_log()
+    );
+    vpn.disconnect();
+    assert_eq!((calls.ups(), calls.downs()), (2, 2));
+}
+
+#[test]
+fn disconnect_from_on_up_returns_at_once_and_closes() {
+    let udp = UdpServer::start(Server::new());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let calls = Calls::watch(&vpn);
+    let took = Arc::new(Mutex::new(None));
+    {
+        let (w, took) = (Arc::downgrade(&vpn), took.clone());
+        vpn.on_up(move |_| {
+            let Some(v) = w.upgrade() else { return };
+            let t0 = std::time::Instant::now();
+            v.disconnect();
+            *took.lock().unwrap() = Some(t0.elapsed());
+            // Waiting from here would wait for this very callback.
+            assert!(v.wait_up(Duration::from_secs(5)).is_err());
+        });
+    }
+    let t0 = std::time::Instant::now();
+    // The link was never up for `connect`: closed under it.
+    assert!(vpn.connect(Duration::from_secs(10)).is_err());
+    wait_until(Duration::from_secs(1), "closed", || {
+        vpn.state() == VpnState::Closed
+    });
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    let took = took.lock().unwrap().expect("on_up ran");
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    // Every callback of the batch ran, and the link's down followed.
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+    wait_supervisor_gone(&vpn);
+    assert!(vpn.start().is_err());
+}
+
+#[test]
+fn close_from_on_down_returns_at_once_and_stops_reconnecting() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let calls = Calls::watch(&vpn);
+    let took = Arc::new(Mutex::new(None));
+    {
+        let (w, took) = (Arc::downgrade(&vpn), took.clone());
+        vpn.on_down(move |_| {
+            let Some(v) = w.upgrade() else { return };
+            let t0 = std::time::Instant::now();
+            L3Device::close(&*v).unwrap();
+            *took.lock().unwrap() = Some(t0.elapsed());
+        });
+    }
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    srv.stopccn();
+    wait_until(Duration::from_secs(1), "closed", || {
+        vpn.state() == VpnState::Closed
+    });
+    let took = took.lock().unwrap().expect("on_down ran");
+    assert!(took < Duration::from_millis(100), "{took:?}");
+    wait_supervisor_gone(&vpn);
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+}
+
+#[test]
+fn last_arc_dropped_in_a_callback() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let weak = Arc::downgrade(&vpn);
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let holder = Arc::new(Mutex::new(Some(vpn)));
+    {
+        let holder = holder.clone();
+        weak.upgrade().unwrap().on_down(move |_| {
+            if let Some(v) = holder.lock().unwrap().take() {
+                v.disconnect();
+            }
+        });
+    }
+    srv.stopccn();
+    // The background thread's own `Arc` is the last: `Drop` runs there, on
+    // its way out, without waiting for itself.
+    wait_until(Duration::from_secs(1), "dropped", || {
+        weak.upgrade().is_none()
+    });
+    assert!(holder.lock().unwrap().is_none());
+}
+
+#[test]
+fn lifecycle_connect_twice_and_nothing_after_disconnect() {
+    let udp = UdpServer::start(Server::new());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let calls = Calls::watch(&vpn);
+    let other = {
+        let vpn = vpn.clone();
+        std::thread::spawn(move || vpn.connect(Duration::from_secs(10)))
+    };
+    let a = vpn.connect(Duration::from_secs(10)).unwrap();
+    let b = other.join().unwrap().unwrap();
+    assert_eq!(a, b);
+    assert_eq!(vpn.connect(Duration::from_secs(1)).unwrap(), a);
+    assert_eq!(calls.ups(), 1, "one background thread, one link");
+
+    vpn.disconnect();
+    assert_eq!(vpn.state(), VpnState::Closed);
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+    let t0 = std::time::Instant::now();
+    assert!(vpn.wait_up(Duration::from_secs(5)).is_err());
+    assert!(vpn.connect(Duration::from_secs(5)).is_err());
+    assert!(t0.elapsed() < Duration::from_millis(100));
+    vpn.disconnect();
+    wait_supervisor_gone(&vpn);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+}
+
+#[test]
+fn disconnect_while_the_tunnel_is_being_set_up() {
+    // Nothing answers: the background thread sits in L2TP's connect.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = plain_config(silent.local_addr().unwrap()).connect_timeout(Duration::from_secs(30));
+    let vpn = Vpn::new(cfg);
+    let calls = Calls::watch(&vpn);
+    vpn.start().unwrap();
+    wait_until(Duration::from_secs(2), "tunnel", || vpn.l2tp().is_some());
+    let t0 = std::time::Instant::now();
+    vpn.disconnect();
+    // Not the connect timeout: at most the unanswered StopCCN's wait.
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(vpn.state(), VpnState::Closed);
+    wait_supervisor_gone(&vpn);
+    assert_eq!((calls.ups(), calls.downs()), (0, 0));
+}
+
+#[test]
+fn disconnect_racing_reconnects() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    for i in 0..5u64 {
+        let vpn = Vpn::new(plain_config(udp.addr).backoff_min(Duration::from_millis(1)));
+        let calls = Calls::watch(&vpn);
+        vpn.connect(Duration::from_secs(10)).unwrap();
+        srv.stopccn();
+        // Somewhere in tear-down, backoff or the next attempt.
+        std::thread::sleep(Duration::from_millis(i * 7));
+        vpn.disconnect();
+        assert_eq!(vpn.state(), VpnState::Closed);
+        let n = (calls.ups(), calls.downs());
+        assert_eq!(n.0, n.1, "every up has its down");
+        wait_supervisor_gone(&vpn);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!((calls.ups(), calls.downs()), n, "nothing after disconnect");
+    }
 }
 
 #[test]

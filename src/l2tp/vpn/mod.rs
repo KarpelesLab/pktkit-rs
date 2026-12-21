@@ -11,10 +11,13 @@ pub(crate) mod tests;
 #[cfg(feature = "ipsec")]
 pub use transport::IpsecTransport;
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use super::{Client, Config, State as L2tpState, UdpTransport};
@@ -58,6 +61,11 @@ pub struct VpnConfig {
     pub backoff_min: Duration,
     /// Cap on the doubling wait. Default 60 s.
     pub backoff_max: Duration,
+    /// How long IPCP may stay down on a link that was up before the link
+    /// counts as failed: the stack is torn down and reconnected. The peer
+    /// may close IPCP alone, to renumber us, say, and PPP negotiates it
+    /// again; this bounds the wait for that. Default 10 s.
+    pub ipcp_grace: Duration,
 }
 
 setters! {
@@ -70,6 +78,7 @@ setters! {
         set reconnect: bool;
         set backoff_min: Duration;
         set backoff_max: Duration;
+        set ipcp_grace: Duration;
     }
 }
 
@@ -98,6 +107,7 @@ impl VpnConfig {
             reconnect: true,
             backoff_min: Duration::from_secs(1),
             backoff_max: Duration::from_secs(60),
+            ipcp_grace: Duration::from_secs(10),
         }
     }
 
@@ -152,6 +162,14 @@ struct Session {
     lower: Lower,
 }
 
+/// A link change PPP reported, for the supervisor to pass on to the
+/// callbacks.
+#[derive(Debug)]
+enum Event {
+    Up(LinkInfo),
+    Down(String),
+}
+
 #[derive(Debug)]
 struct Ctl {
     state: VpnState,
@@ -161,10 +179,25 @@ struct Ctl {
     generation: u64,
     /// Why the current attempt's session ended, once it has.
     down: Option<String>,
+    /// What PPP has, as soon as it has it.
     link: Option<LinkInfo>,
     last_error: Option<String>,
     /// Attempts that failed to bring the link up, for `connect`.
     failures: u64,
+    /// The supervisor thread while it runs. User callbacks run there only,
+    /// so a `disconnect` from it is one from a callback, which must not
+    /// wait for the thread it is on.
+    supervisor: Option<ThreadId>,
+    /// Link changes not yet reported to the callbacks, oldest first.
+    events: VecDeque<Event>,
+    /// The link the callbacks were last told came up, until they are told
+    /// it went down: every `on_up` is paired with one `on_down`.
+    reported: Option<LinkInfo>,
+    /// The supervisor is running user callbacks.
+    dispatching: bool,
+    /// Since when IPCP has been down on this attempt's link, after it was
+    /// up: past [`VpnConfig::ipcp_grace`] the attempt has failed.
+    ipcp_down_since: Option<Instant>,
 }
 
 /// An L2TP/IPsec (or plain L2TP) VPN client as one L3 device.
@@ -251,6 +284,11 @@ impl Vpn {
                 link: None,
                 last_error: None,
                 failures: 0,
+                supervisor: None,
+                events: VecDeque::new(),
+                reported: None,
+                dispatching: false,
+                ipcp_down_since: None,
             }),
             cv: Condvar::new(),
             up_fns: Mutex::new(Vec::new()),
@@ -269,47 +307,35 @@ impl Vpn {
                 let _ = s.l2tp.send_ppp(frame);
             }
         });
+        // These run on whichever thread fed PPP, its own included; user
+        // callbacks must not, as they may call back in (see `dispatch`), so
+        // they queue the change for the supervisor.
         let w = Arc::downgrade(self);
         self.ppp.on_up(move |info| {
             let Some(v) = w.upgrade() else { return };
-            // The snapshot and the link change together under `up_fns`, so
-            // a callback registered meanwhile runs exactly once: from here,
-            // or from `on_up` seeing the link.
-            let fns = {
-                let fns = lock(&v.up_fns);
-                v.lock_ctl().link = Some(info.clone());
-                fns.clone()
-            };
-            for f in fns {
-                f(info);
-            }
-            // Only now is the link up for `connect`: what the callbacks set
-            // up (a NAT's address, DNS) is in place when it returns.
             let mut c = v.lock_ctl();
-            if !c.closed && c.link.is_some() {
-                c.state = VpnState::Up;
-            }
+            c.link = Some(info.clone());
+            c.ipcp_down_since = None;
+            c.events.push_back(Event::Up(info.clone()));
             v.cv.notify_all();
         });
         let w = Arc::downgrade(self);
         self.ppp.on_down(move || {
             let Some(v) = w.upgrade() else { return };
-            let reason = {
-                let mut c = v.lock_ctl();
-                c.link = None;
-                if c.state == VpnState::Up {
-                    c.state = VpnState::Connecting;
-                }
-                v.cv.notify_all();
-                c.down.clone()
-            };
+            let reason = v.lock_ctl().down.clone();
+            // Without a reason of its own, PPP's: an IPCP that closed alone
+            // leaves none.
             let reason = reason
                 .or_else(|| v.ppp.last_error())
-                .unwrap_or_else(|| "link down".to_string());
-            let fns = lock(&v.down_fns).clone();
-            for f in fns {
-                f(&reason);
+                .unwrap_or_else(|| "ppp: IPCP down".to_string());
+            let mut c = v.lock_ctl();
+            c.link = None;
+            if c.state == VpnState::Up {
+                c.state = VpnState::Connecting;
             }
+            c.ipcp_down_since.get_or_insert_with(Instant::now);
+            c.events.push_back(Event::Down(reason));
+            v.cv.notify_all();
         });
         let w = Arc::downgrade(self);
         self.ppp.on_finished(move || {
@@ -346,23 +372,37 @@ impl Vpn {
 
     /// Call `f` each time the link comes up, with the address, peer, DNS
     /// servers and MTU IPCP settled on. Callbacks accumulate; if the link
-    /// is up already, `f` is also called at once. They run on the thread
-    /// that delivered the last negotiation packet: keep them short, and do
-    /// not call [`disconnect`](Self::disconnect) from one.
+    /// is up already, `f` is also called at once, on the caller's thread.
+    ///
+    /// Otherwise callbacks run on the VPN's background thread, one at a
+    /// time and in order, before [`connect`](Self::connect) or
+    /// [`wait_up`](Self::wait_up) return the link: what they set up (a
+    /// NAT's address, DNS servers) is in place by then. Keep them short:
+    /// the VPN waits for them. They may call anything on the VPN, including
+    /// [`disconnect`](Self::disconnect), which from a callback returns at
+    /// once and leaves the tear-down to the background thread for when the
+    /// callback returns. Every `on_up` call is followed by one to the
+    /// [`on_down`](Self::on_down) callbacks once that link is gone, even if
+    /// the VPN was closed meanwhile; no `on_up` callback starts after
+    /// `disconnect` was called.
     pub fn on_up(&self, f: impl Fn(&LinkInfo) + Send + Sync + 'static) {
         let f: UpFn = Arc::new(f);
+        // Registration and `report_up` both hold `up_fns` while they look
+        // at `reported`: a callback registered meanwhile runs exactly once,
+        // from here or from there.
         let link = {
             let mut fns = lock(&self.up_fns);
             fns.push(f.clone());
-            self.lock_ctl().link.clone()
+            self.lock_ctl().reported.clone()
         };
         if let Some(link) = link {
             f(&link);
         }
     }
 
-    /// Call `f` with a reason each time a link that was up goes down.
-    /// Callbacks accumulate; the same rules as [`on_up`](Self::on_up).
+    /// Call `f` with a reason each time a link that was up goes down, IPCP
+    /// alone included: the address is no longer valid. Callbacks
+    /// accumulate; they run like [`on_up`](Self::on_up)'s.
     pub fn on_down(&self, f: impl Fn(&str) + Send + Sync + 'static) {
         lock(&self.down_fns).push(Arc::new(f));
     }
@@ -441,7 +481,9 @@ impl Vpn {
     }
 
     /// Wait up to `timeout` for the link to be up, through as many attempts
-    /// as that takes.
+    /// as that takes. Fails at once once the VPN is closed, or when called
+    /// from an [`on_up`](Self::on_up) or [`on_down`](Self::on_down)
+    /// callback, which the link waits for.
     pub fn wait_up(&self, timeout: Duration) -> Result<LinkInfo> {
         self.wait(timeout, None)
     }
@@ -449,12 +491,24 @@ impl Vpn {
     fn wait(&self, timeout: Duration, failures: Option<u64>) -> Result<LinkInfo> {
         let deadline = Instant::now() + timeout;
         let mut c = self.lock_ctl();
+        if c.supervisor == Some(std::thread::current().id()) {
+            // The link is up for `wait` only once the callbacks have
+            // returned: from one, it would always time out.
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "waiting for the vpn from one of its callbacks",
+            ));
+        }
         loop {
+            // Closed first: the link stays up for a moment after
+            // `disconnect`, while the background thread gets to it.
+            if c.closed {
+                return Err(io::Error::new(io::ErrorKind::NotConnected, "vpn closed"));
+            }
             if let (VpnState::Up, Some(link)) = (c.state, &c.link) {
                 return Ok(link.clone());
             }
-            let failed = failures.is_some_and(|n| c.failures > n);
-            if failed || c.state == VpnState::Closed {
+            if failures.is_some_and(|n| c.failures > n) || c.state == VpnState::Closed {
                 let why = c.last_error.clone().unwrap_or_else(|| "vpn closed".into());
                 return Err(io::Error::new(io::ErrorKind::NotConnected, why));
             }
@@ -475,23 +529,46 @@ impl Vpn {
     }
 
     /// Close the link gracefully (LCP Terminate, then L2TP CDN and
-    /// StopCCN, then the IPsec DELETEs) and stop reconnecting. Waits a few
-    /// seconds at most for the goodbyes. Idempotent.
+    /// StopCCN, then the IPsec DELETEs) and stop reconnecting. Idempotent.
+    ///
+    /// Waits for the [`on_down`](Self::on_down) callbacks of a link that
+    /// was up, and a few seconds at most for the goodbyes; no callback runs
+    /// after it returns. Called from a callback, it only asks for all that
+    /// and returns at once.
     ///
     /// [`L3Device::close`] does the same.
     pub fn disconnect(&self) {
         let mut c = self.lock_ctl();
-        if c.closed {
+        if !c.closed {
+            c.closed = true;
+            self.cv.notify_all();
+            if !c.started {
+                c.state = VpnState::Closed;
+                return;
+            }
+        }
+        if !c.started || c.supervisor == Some(std::thread::current().id()) {
             return;
         }
-        c.closed = true;
-        self.cv.notify_all();
-        if !c.started {
-            c.state = VpnState::Closed;
-            return;
+        if c.state == VpnState::Connecting {
+            drop(c);
+            // A tunnel still being set up would hold the background thread
+            // until `connect_timeout`; closing it ends the wait at once. Once
+            // established, the background thread says goodbye itself.
+            if let Some(s) = self.current()
+                && s.l2tp.state() != L2tpState::Established
+            {
+                let _ = s.l2tp.close();
+            }
+            c = self.lock_ctl();
         }
-        // The background thread tears down; give it the time the goodbyes
-        // take, and a little more.
+        // The background thread reports a link that was up as down as soon
+        // as it sees `closed`; past this point no callback runs.
+        while c.dispatching || c.reported.is_some() {
+            c = self.cv.wait(c).unwrap_or_else(|e| e.into_inner());
+        }
+        // Then it tears down; give it the time the goodbyes take, and a
+        // little more.
         let deadline = Instant::now() + GOODBYE_WAIT * 3;
         while c.state != VpnState::Closed {
             let now = Instant::now();
@@ -508,6 +585,7 @@ impl Vpn {
 
     /// The background thread: attempt, hold, tear down, back off, again.
     fn run(self: Arc<Self>) {
+        self.lock_ctl().supervisor = Some(std::thread::current().id());
         let mut delay = self.cfg.backoff_min;
         loop {
             let generation = {
@@ -517,30 +595,38 @@ impl Vpn {
                 }
                 c.generation += 1;
                 c.down = None;
+                c.ipcp_down_since = None;
                 c.state = VpnState::Connecting;
                 self.cv.notify_all();
                 c.generation
             };
+            let mut graceful = false;
             match self.attempt(generation) {
                 Ok(()) => {
                     delay = self.cfg.backoff_min;
+                    graceful = self.hold();
                     let mut c = self.lock_ctl();
-                    while c.down.is_none() && !c.closed {
-                        c = self.cv.wait(c).unwrap_or_else(|e| e.into_inner());
-                    }
                     if let Some(why) = c.down.clone() {
                         c.last_error = Some(why);
                     }
                 }
                 Err(e) => {
+                    // Recorded as the session's end too, so that a link
+                    // coming up this late is not reported.
+                    self.signal_down(generation, e.to_string());
                     let mut c = self.lock_ctl();
                     c.last_error = Some(e.to_string());
                     c.failures += 1;
                     self.cv.notify_all();
                 }
             }
+            // Users hear of the link's end before the goodbyes, which may
+            // take seconds.
+            self.end_reports();
             let closed = self.lock_ctl().closed;
-            self.teardown(closed);
+            self.teardown(closed || graceful);
+            // What tear-down queued: a down already reported.
+            self.dispatch();
             let mut c = self.lock_ctl();
             if c.closed || !self.cfg.reconnect {
                 break;
@@ -564,7 +650,126 @@ impl Vpn {
         let mut c = self.lock_ctl();
         c.state = VpnState::Closed;
         c.link = None;
+        c.supervisor = None;
         self.cv.notify_all();
+    }
+
+    /// Supervisor: report queued link changes and wait until `step` is
+    /// done, or until the time it names, then ask it again.
+    fn supervise<R>(&self, mut step: impl FnMut(&mut Ctl, Instant) -> Step<R>) -> R {
+        loop {
+            self.dispatch();
+            let mut c = self.lock_ctl();
+            // Checked under the lock the queue is filled under: nothing is
+            // missed between here and the wait.
+            if !c.events.is_empty() {
+                continue;
+            }
+            let now = Instant::now();
+            match step(&mut c, now) {
+                Step::Done(r) => return r,
+                Step::Until(Some(t)) => {
+                    let slice = crate::time::wait_slice(t.saturating_duration_since(now));
+                    drop(self.cv.wait_timeout(c, slice));
+                }
+                Step::Until(None) => drop(self.cv.wait(c)),
+            }
+        }
+    }
+
+    /// Supervisor: hold the session while it is up, until it ends, the VPN
+    /// is closed, or IPCP has been down longer than the grace period.
+    /// Returns whether the session ended that last way: PPP is still up,
+    /// worth a goodbye.
+    fn hold(&self) -> bool {
+        let grace = self.cfg.ipcp_grace;
+        self.supervise(|c, now| {
+            if c.closed || c.down.is_some() {
+                return Step::Done(false);
+            }
+            let Some(since) = c.ipcp_down_since else {
+                return Step::Until(None);
+            };
+            match since.checked_add(grace) {
+                Some(end) if now >= end => {
+                    c.down = Some(format!("ppp: IPCP down for more than {grace:?}"));
+                    Step::Done(true)
+                }
+                end => Step::Until(end),
+            }
+        })
+    }
+
+    /// Supervisor: run the callbacks for the queued link changes.
+    fn dispatch(&self) {
+        loop {
+            let ev = self.lock_ctl().events.pop_front();
+            match ev {
+                None => return,
+                Some(Event::Up(info)) => self.report_up(info),
+                Some(Event::Down(why)) => self.report_down(why),
+            }
+        }
+    }
+
+    /// Supervisor: the session is over; if the callbacks were told of a
+    /// link, tell them it is gone.
+    fn end_reports(&self) {
+        self.dispatch();
+        let why = {
+            let c = self.lock_ctl();
+            if c.reported.is_none() {
+                return;
+            }
+            c.down.clone().unwrap_or_else(|| "closed locally".into())
+        };
+        self.report_down(why);
+    }
+
+    fn report_up(&self, info: LinkInfo) {
+        let fns = {
+            let fns = lock(&self.up_fns);
+            let mut c = self.lock_ctl();
+            // Up after the session ended, or after `disconnect`: the link is
+            // as good as gone, and must not be announced.
+            if c.closed || c.down.is_some() {
+                return;
+            }
+            c.reported = Some(info.clone());
+            c.dispatching = true;
+            fns.clone()
+        };
+        let _done = Dispatching(self);
+        for f in fns {
+            // A panicking callback must not take the supervisor with it:
+            // nothing would tear down or reconnect, and `disconnect` would
+            // wait for a report that never comes.
+            let _ = catch_unwind(AssertUnwindSafe(|| f(&info)));
+        }
+        // Only now is the link up for `connect`: what the callbacks set up
+        // is in place when it returns.
+        let mut c = self.lock_ctl();
+        if !c.closed && c.down.is_none() && c.link.is_some() {
+            c.state = VpnState::Up;
+        }
+    }
+
+    fn report_down(&self, why: String) {
+        let fns = {
+            let fns = lock(&self.down_fns);
+            let mut c = self.lock_ctl();
+            // PPP's down after the supervisor already reported the end,
+            // or for a link never reported up.
+            if c.reported.take().is_none() {
+                return;
+            }
+            c.dispatching = true;
+            fns.clone()
+        };
+        let _done = Dispatching(self);
+        for f in fns {
+            let _ = catch_unwind(AssertUnwindSafe(|| f(&why)));
+        }
     }
 
     /// Bring up IPsec, L2TP and PPP. On success the session is installed
@@ -573,36 +778,40 @@ impl Vpn {
         let deadline = Instant::now() + self.cfg.connect_timeout;
         let session = self.open_session(generation)?;
         *lock(&self.session) = Some(session.clone());
+        // After installing the session: a `disconnect` either sees it, and
+        // closes it, or set `closed` before this.
+        if self.lock_ctl().closed {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "vpn closed"));
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         session.l2tp.connect(left)?;
         self.ppp.start();
-        let mut c = self.lock_ctl();
-        loop {
+        self.supervise(|c, now| {
             if c.closed {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "vpn closed"));
+                return Step::Done(Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "vpn closed",
+                )));
             }
             if let Some(why) = &c.down {
-                return Err(io::Error::new(
+                return Step::Done(Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     why.clone(),
-                ));
+                )));
             }
-            if c.state == VpnState::Up && c.link.is_some() {
-                return Ok(());
+            // Up, and reported: the session holds from here on, through
+            // an IPCP that may already have gone down again (see `hold`).
+            if c.reported.is_some() || c.ipcp_down_since.is_some() {
+                return Step::Done(Ok(()));
             }
-            let now = Instant::now();
             if now >= deadline {
-                return Err(io::Error::new(
+                return Step::Done(Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "ppp: link not up in time",
-                ));
+                )));
             }
-            c = self
-                .cv
-                .wait_timeout(c, deadline - now)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
-        }
+            Step::Until(Some(deadline))
+        })
     }
 
     /// Resolve the server and set up what carries L2TP, IPsec included,
@@ -699,6 +908,24 @@ impl Vpn {
     }
 }
 
+/// What a [`Vpn::supervise`] step decided.
+enum Step<R> {
+    Done(R),
+    /// Ask again once something changes, or at this time.
+    Until(Option<Instant>),
+}
+
+/// Clears [`Ctl::dispatching`] when the callbacks are done, panicking or
+/// not.
+struct Dispatching<'a>(&'a Vpn);
+
+impl Drop for Dispatching<'_> {
+    fn drop(&mut self) {
+        self.0.lock_ctl().dispatching = false;
+        self.0.cv.notify_all();
+    }
+}
+
 /// Poll `done` until it holds or `limit` passes.
 fn wait_for(limit: Duration, done: impl Fn() -> bool) {
     let deadline = Instant::now() + limit;
@@ -733,8 +960,10 @@ fn resolve(host: &str) -> Result<IpAddr> {
 
 impl Drop for Vpn {
     fn drop(&mut self) {
-        // Only reached once the background thread is gone (it holds an
-        // `Arc`), or if it never ran: nothing left to stop but PPP's timer.
+        // Only reached once the background thread is done with the VPN (it
+        // holds an `Arc`), or if it never ran: nothing left to stop but
+        // PPP's timer, and nothing to wait for. The last `Arc` may well be
+        // the background thread's own, dropped on its way out.
         self.ppp.lower_down();
     }
 }
@@ -767,7 +996,7 @@ impl L3Device for Vpn {
         ))
     }
 
-    /// [`disconnect`](Vpn::disconnect).
+    /// [`disconnect`](Vpn::disconnect), so equally safe from a callback.
     fn close(&self) -> Result<()> {
         self.disconnect();
         Ok(())
