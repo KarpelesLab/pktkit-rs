@@ -28,6 +28,16 @@ semantic versioning once it reaches 1.0.
   hidden AVPs. Runs over any datagram `Transport`; `UdpTransport` follows an
   LNS that answers from a new port.
 
+### Added — PPP
+
+- New `ppp` feature: a PPP client engine for packet transports such as L2TP
+  (no HDLC framing), exposed as an `L3Device`. Implements the RFC 1661 option
+  negotiation automaton for LCP (MRU, Magic-Number loop detection, PFC, ACFC,
+  Echo keepalives, Protocol-/Code-Reject), PAP, CHAP-MD5 and MS-CHAPv2 client
+  authentication (with authenticator-response verification and the RFC 2759
+  known-answer test), and IPCP with address assignment and RFC 1877 DNS
+  servers. `ppp::mschap` also exposes the RFC 3079 MPPE key derivation.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other

@@ -110,6 +110,16 @@ socks = []
 # for tunnel authentication and hidden AVPs.
 l2tp = ["dep:purecrypto", "purecrypto/hash"]
 
+# PPP over packet transports (L2TP): LCP, PAP / CHAP-MD5 / MS-CHAPv2 client
+# authentication and IPCP, exposed as an L3Device. MS-CHAPv2 needs MD4 and
+# single DES, which purecrypto keeps behind `legacy-ciphers`.
+ppp = [
+    "dep:purecrypto",
+    "purecrypto/hash",
+    "purecrypto/legacy-ciphers",
+    "purecrypto/rng",
+]
+
 # Exposes crate-internal parser entry points to the fuzz targets and the
 # randomized robustness test. Not part of `full`; never enable it as a
 # dependent -- it is not covered by semver.
@@ -135,6 +145,7 @@ full = [
     "ovpn",
     "socks",
     "l2tp",
+    "ppp",
 ]
 
 [dependencies]

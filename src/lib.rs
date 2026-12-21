@@ -231,3 +231,7 @@ pub mod socks;
 #[cfg(feature = "l2tp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "l2tp")))]
 pub mod l2tp;
+
+#[cfg(feature = "ppp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ppp")))]
+pub mod ppp;
