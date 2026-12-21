@@ -173,7 +173,7 @@ sockets there, so the crate works as a sans-I/O stack that the embedder drives:
   `serve_with_done`. The sans-I/O
   cores (`wg::Handler`, `ovpn::Peer`, `nat`, `vtcp`, the codecs) are all
   there.
-- **Nothing blocks.** `vclient`'s `TcpConn`, `UdpConn` and `Listener` return
+- **Nothing blocks.** `vclient`'s `TcpConn`, `UdpConn`, `UdpSocket` and `Listener` return
   `ErrorKind::WouldBlock` where they would have waited. Open connections with
   `Client::dial_tcp_nonblocking` and check `TcpConn::poll_connect`.
 - **You run the timers.** Work that a background thread does elsewhere is a
@@ -332,7 +332,9 @@ local applications reach the virtual network over SOCKS4, SOCKS4a or SOCKS5
 Hostnames resolve on the virtual side through `Client::resolve`; set
 `virtual_dns(true)` on the client so the queries stay there too, or
 `resolve_on_host(true)` on the server to use the host's resolver instead.
-`socks::HostDialer` makes a plain SOCKS server out of the same code.
+`socks::HostDialer` makes a plain SOCKS server out of the same code. A UDP
+association relays from one outbound socket (`Client::bind_udp` on the
+virtual side), so every destination sees the same source port.
 
 ```rust,ignore
 // requires: --features "socks vclient"

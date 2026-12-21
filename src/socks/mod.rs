@@ -22,10 +22,10 @@ Supported:
   given to [`ServerConfig::auth`]. CONNECT and UDP ASSOCIATE; BIND is
   answered with \"command not supported\".
 
-Each UDP destination gets its own outbound socket from
-[`Dialer::dial_udp`], so replies from different destinations reach the
-client through one relay port but leave the dialer from different local
-ports.
+A UDP association relays through one outbound socket per address family
+from [`Dialer::bind_udp`], as a real SOCKS server does: every destination
+sees the same source port, which DNS, QUIC, STUN and games expect. Replies
+are passed back only from the endpoints the client has sent to.
 "
 )]
 #![cfg_attr(
@@ -57,7 +57,7 @@ mod server;
 
 pub use codec::{Command, Method, Reply, TargetAddr};
 #[cfg(not(target_family = "wasm"))]
-pub use dialer::{Datagram, Dialer, HostDialer, Stream};
+pub use dialer::{DatagramSocket, Dialer, HostDialer, Stream};
 #[cfg(not(target_family = "wasm"))]
 pub use server::{CredentialCheck, Server, ServerConfig};
 

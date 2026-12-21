@@ -2,9 +2,7 @@
 
 use crate::Result;
 use std::io;
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket,
-};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
 
 /// A connected byte stream the proxy pipes to and from.
@@ -29,30 +27,34 @@ pub trait Stream: Send + Sync {
     fn local_addr(&self) -> Result<SocketAddr>;
 }
 
-/// A UDP socket connected to one remote, as the proxy uses for each
-/// destination of a UDP association. A receive that runs into its timeout
-/// returns `WouldBlock` or `TimedOut`.
-pub trait Datagram: Send + Sync {
-    /// Send one datagram to the connected remote.
-    fn send(&self, buf: &[u8]) -> Result<usize>;
-    /// Receive one datagram from the connected remote.
-    fn recv(&self, buf: &mut [u8]) -> Result<usize>;
-    /// Bound how long [`recv`](Self::recv) blocks.
+/// An unconnected UDP socket, as the proxy relays one UDP association
+/// through: every destination the client names is sent to from it, so all
+/// of them see the same source address and port, as they would from the
+/// client's own socket. A receive that runs into its timeout returns
+/// `WouldBlock` or `TimedOut`.
+pub trait DatagramSocket: Send + Sync {
+    /// Send one datagram to `addr`.
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize>;
+    /// Receive one datagram and who sent it.
+    fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)>;
+    /// Bound how long [`recv_from`](Self::recv_from) blocks.
     fn set_read_timeout(&self, t: Option<Duration>) -> Result<()>;
+    /// The local endpoint.
+    fn local_addr(&self) -> Result<SocketAddr>;
 }
 
 /// Opens the proxy's outbound connections.
-///
-/// A dialer per destination rather than one unconnected UDP socket, since
-/// that is what a virtual stack such as `vclient` offers,
-/// and it filters replies to the destination for free.
 pub trait Dialer: Send + Sync {
     /// Open a TCP connection to `addr`, giving up after `timeout`.
     fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<Box<dyn Stream>>;
     /// Resolve `host` to addresses, preferred first.
     fn resolve(&self, host: &str) -> Result<Vec<IpAddr>>;
-    /// Open a UDP socket connected to `addr`.
-    fn dial_udp(&self, addr: SocketAddr) -> Result<Box<dyn Datagram>>;
+    /// Open an unconnected UDP socket on `local`, on a port of the dialer's
+    /// choosing. The proxy passes the unspecified address (`0.0.0.0` or
+    /// `::`) of the family it is about to send to, and opens at most one
+    /// socket per family for each UDP association. A socket that can reach
+    /// both families may be returned for either.
+    fn bind_udp(&self, local: IpAddr) -> Result<Box<dyn DatagramSocket>>;
 }
 
 impl Stream for TcpStream {
@@ -76,15 +78,18 @@ impl Stream for TcpStream {
     }
 }
 
-impl Datagram for UdpSocket {
-    fn send(&self, buf: &[u8]) -> Result<usize> {
-        UdpSocket::send(self, buf)
+impl DatagramSocket for UdpSocket {
+    fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
+        UdpSocket::send_to(self, buf, addr)
     }
-    fn recv(&self, buf: &mut [u8]) -> Result<usize> {
-        UdpSocket::recv(self, buf)
+    fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+        UdpSocket::recv_from(self, buf)
     }
     fn set_read_timeout(&self, t: Option<Duration>) -> Result<()> {
         UdpSocket::set_read_timeout(self, t)
+    }
+    fn local_addr(&self) -> Result<SocketAddr> {
+        UdpSocket::local_addr(self)
     }
 }
 
@@ -103,15 +108,8 @@ impl Dialer for HostDialer {
         host_resolve(host)
     }
 
-    fn dial_udp(&self, addr: SocketAddr) -> Result<Box<dyn Datagram>> {
-        let any: IpAddr = if addr.is_ipv4() {
-            Ipv4Addr::UNSPECIFIED.into()
-        } else {
-            Ipv6Addr::UNSPECIFIED.into()
-        };
-        let s = UdpSocket::bind((any, 0))?;
-        s.connect(addr)?;
-        Ok(Box::new(s))
+    fn bind_udp(&self, local: IpAddr) -> Result<Box<dyn DatagramSocket>> {
+        Ok(Box::new(UdpSocket::bind((local, 0))?))
     }
 }
 
@@ -132,7 +130,7 @@ pub(super) fn host_resolve(host: &str) -> Result<Vec<IpAddr>> {
 #[cfg(feature = "vclient")]
 mod virt {
     use super::*;
-    use crate::vclient::{Client, TcpConn, UdpConn};
+    use crate::vclient::{Client, TcpConn};
 
     impl Stream for TcpConn {
         fn read(&self, buf: &mut [u8]) -> Result<usize> {
@@ -158,16 +156,19 @@ mod virt {
         }
     }
 
-    impl Datagram for UdpConn {
-        fn send(&self, buf: &[u8]) -> Result<usize> {
-            UdpConn::send(self, buf)
+    impl DatagramSocket for crate::vclient::UdpSocket {
+        fn send_to(&self, buf: &[u8], addr: SocketAddr) -> Result<usize> {
+            crate::vclient::UdpSocket::send_to(self, buf, addr)
         }
-        fn recv(&self, buf: &mut [u8]) -> Result<usize> {
-            UdpConn::recv(self, buf)
+        fn recv_from(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
+            crate::vclient::UdpSocket::recv_from(self, buf)
         }
         fn set_read_timeout(&self, t: Option<Duration>) -> Result<()> {
-            UdpConn::set_read_timeout(self, t);
+            crate::vclient::UdpSocket::set_read_timeout(self, t);
             Ok(())
+        }
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(crate::vclient::UdpSocket::local_addr(self))
         }
     }
 
@@ -184,8 +185,19 @@ mod virt {
         fn resolve(&self, host: &str) -> Result<Vec<IpAddr>> {
             Client::resolve(self, host)
         }
-        fn dial_udp(&self, addr: SocketAddr) -> Result<Box<dyn Datagram>> {
-            Ok(Box::new(Client::dial_udp(self, addr)?))
+        /// The socket is bound at every address of the client, so one
+        /// serves both families; an address that is not the client's own is
+        /// refused.
+        fn bind_udp(&self, local: IpAddr) -> Result<Box<dyn DatagramSocket>> {
+            let mut ours = local.is_unspecified();
+            crate::L3Device::for_each_addr(self, &mut |p| ours |= p.addr() == local);
+            if !ours {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "not an address of the client",
+                ));
+            }
+            Ok(Box::new(Client::bind_udp(self, 0)?))
         }
     }
 }

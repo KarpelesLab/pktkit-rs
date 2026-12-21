@@ -565,8 +565,8 @@ impl Dialer for CountingDialer {
             Err(io::Error::new(io::ErrorKind::NotFound, "no such name"))
         }
     }
-    fn dial_udp(&self, addr: SocketAddr) -> io::Result<Box<dyn Datagram>> {
-        HostDialer.dial_udp(addr)
+    fn bind_udp(&self, local: IpAddr) -> io::Result<Box<dyn DatagramSocket>> {
+        HostDialer.bind_udp(local)
     }
 }
 
@@ -707,6 +707,78 @@ fn udp_associate_honours_the_announced_port() {
     assert!(udp_recv(&client).unwrap().ends_with(b"yes"));
 }
 
+/// A UDP echo that appends the sender's address, as `|addr`.
+fn udp_who_server() -> SocketAddr {
+    let s = UdpSocket::bind(loopback()).unwrap();
+    let addr = s.local_addr().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = s.recv_from(&mut buf) {
+            let _ = s.send_to(&who_reply(&buf[..n], from), from);
+        }
+    });
+    addr
+}
+
+fn who_reply(payload: &[u8], from: SocketAddr) -> Vec<u8> {
+    let mut out = payload.to_vec();
+    out.extend_from_slice(format!("|{from}").as_bytes());
+    out
+}
+
+/// Send `payload` to `target` through the relay; return who the target
+/// says sent it, after checking the reply's header names `target`.
+fn relayed_source(
+    client: &UdpSocket,
+    relay: SocketAddr,
+    target: SocketAddr,
+    payload: &[u8],
+) -> SocketAddr {
+    client
+        .send_to(&udp_request(target, payload), relay)
+        .unwrap();
+    let reply = udp_recv(client).expect("no answer through the relay");
+    let (hdr, off) = UdpHeader::parse(&reply).unwrap();
+    assert_eq!(hdr.target, TargetAddr::Ip(target));
+    let body = std::str::from_utf8(&reply[off..]).unwrap();
+    let (echo, from) = body.split_once('|').unwrap();
+    assert_eq!(echo.as_bytes(), payload);
+    from.parse().unwrap()
+}
+
+/// Every destination of one association sees one source port, and only
+/// destinations the client has sent to get through to it.
+#[test]
+fn udp_associate_relays_from_one_socket() {
+    let (one, two) = (udp_who_server(), udp_who_server());
+    let server = start(cfg());
+    let (_ctrl, code, relay) = socks5(&server, None, Command::UDP_ASSOCIATE, loopback().into());
+    assert_eq!(code, 0);
+    let client = udp_client();
+    let from_one = relayed_source(&client, relay, one, b"first");
+    let from_two = relayed_source(&client, relay, two, b"second");
+    assert_eq!(from_one, from_two);
+    assert_eq!(relayed_source(&client, relay, one, b"again"), from_one);
+
+    // A stranger who learns the outbound port cannot reach the client...
+    let stranger = udp_client();
+    stranger.send_to(b"unsolicited", from_one).unwrap();
+    assert_eq!(udp_recv(&client), None);
+    // ...until the client sends to it.
+    let target = stranger.local_addr().unwrap();
+    client
+        .send_to(&udp_request(target, b"hello"), relay)
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let (n, outbound) = stranger.recv_from(&mut buf).unwrap();
+    assert_eq!((&buf[..n], outbound), (&b"hello"[..], from_one));
+    stranger.send_to(b"welcome", outbound).unwrap();
+    let reply = udp_recv(&client).expect("no reply from a destination");
+    let (hdr, off) = UdpHeader::parse(&reply).unwrap();
+    assert_eq!(hdr.target, TargetAddr::Ip(target));
+    assert_eq!(&reply[off..], b"welcome");
+}
+
 #[test]
 fn close_stops_everything() {
     let echo = echo_server();
@@ -837,4 +909,45 @@ fn connect_through_vclient() {
         "10.0.0.2:8".parse::<SocketAddr>().unwrap().into(),
     );
     assert_eq!(Reply(code), Reply::CONNECTION_REFUSED);
+}
+
+/// UDP ASSOCIATE into a virtual network: a host client, the proxy, vclient
+/// `near`, and on the far side vclient `far` running UDP echoes on two
+/// ports. Both see the association's datagrams come from one port.
+#[cfg(feature = "vclient")]
+#[test]
+fn udp_associate_through_vclient() {
+    use crate::vclient::{Client, ClientConfig};
+    let near = Client::new(ClientConfig::default().prefix("10.0.0.1/24".parse().unwrap()));
+    let far = Client::new(ClientConfig::default().prefix("10.0.0.2/24".parse().unwrap()));
+    crate::connect_l3(near.clone(), far.clone());
+    for port in [7, 8] {
+        let sock = far.bind_udp(port).unwrap();
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let _ = sock.send_to(&who_reply(&buf[..n], from), from);
+            }
+        });
+    }
+
+    let server = start_with(cfg(), near.clone());
+    let (_ctrl, code, relay) = socks5(&server, None, Command::UDP_ASSOCIATE, loopback().into());
+    assert_eq!(code, 0);
+    let client = udp_client();
+    let seven: SocketAddr = "10.0.0.2:7".parse().unwrap();
+    let eight: SocketAddr = "10.0.0.2:8".parse().unwrap();
+    let from_seven = relayed_source(&client, relay, seven, b"to seven");
+    let from_eight = relayed_source(&client, relay, eight, b"to eight");
+    assert_eq!(from_seven.ip(), "10.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(from_seven, from_eight);
+
+    // A virtual host the client never sent to cannot reach it.
+    let stranger = far.bind_udp(9).unwrap();
+    stranger.send_to(b"unsolicited", from_seven).unwrap();
+    assert_eq!(udp_recv(&client), None);
+
+    // An address that is not the client's own is refused as a bind.
+    assert!(Dialer::bind_udp(&*near, "10.0.0.9".parse().unwrap()).is_err());
+    assert!(Dialer::bind_udp(&*near, "10.0.0.1".parse().unwrap()).is_ok());
 }

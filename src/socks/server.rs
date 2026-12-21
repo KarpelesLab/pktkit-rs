@@ -4,7 +4,7 @@ use super::codec::{
     self, Command, Method, Reply, SOCKS4_VERSION, SOCKS5_VERSION, Socks4Request, Socks5Request,
     TargetAddr, UdpHeader, UserPass,
 };
-use super::dialer::{Datagram, Dialer, Stream, host_resolve};
+use super::dialer::{DatagramSocket, Dialer, Stream, host_resolve};
 use crate::Result;
 use crate::time::Instant;
 use std::collections::HashMap;
@@ -30,9 +30,13 @@ const MAX_HANDSHAKE: usize = 4096;
 /// Of the addresses a name resolves to, how many a CONNECT tries in turn.
 const MAX_DIAL_ATTEMPTS: usize = 4;
 
-/// Destinations one UDP association keeps a socket and a reader thread
-/// for. Past this the least recently used is dropped.
-const MAX_UDP_DESTS: usize = 64;
+/// Destinations one UDP association takes replies from: those the client
+/// has sent to most recently. Past this the least recently used is
+/// forgotten, and its replies dropped until the client sends to it again.
+const MAX_UDP_PEERS: usize = 256;
+
+/// Hostnames one UDP association keeps resolved.
+const MAX_UDP_NAMES: usize = 64;
 
 /// Decides whether an RFC 1929 username and password are good.
 pub type CredentialCheck = Arc<dyn Fn(&[u8], &[u8]) -> bool + Send + Sync>;
@@ -574,9 +578,10 @@ impl Conn<'_> {
             control_ip: self.peer.ip().to_canonical(),
             announced_port: announced.port(),
             client: Mutex::new(None),
-            dests: Mutex::new(HashMap::new()),
+            out: Mutex::new([None, None]),
+            peers: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
-            retired: Mutex::new(Vec::new()),
+            readers: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
         });
         let relay_thread = {
@@ -599,9 +604,9 @@ impl Conn<'_> {
         }
         assoc.done.store(true, Ordering::Release);
         let _ = relay_thread.join();
-        let mut handles: Vec<JoinHandle<()>> = std::mem::take(&mut *assoc.retired.lock().unwrap());
-        handles.extend(assoc.dests.lock().unwrap().drain().map(|(_, d)| d.reader));
-        for h in handles {
+        // The relay thread, the only one to start readers, has ended.
+        let readers = std::mem::take(&mut *assoc.readers.lock().unwrap());
+        for h in readers {
             let _ = h.join();
         }
         Ok(())
@@ -721,17 +726,8 @@ impl Link {
     }
 }
 
-/// One outbound UDP destination of an association.
-struct Dest {
-    conn: Arc<dyn Datagram>,
-    last: Instant,
-    /// Tells the reader to stop when the destination is evicted.
-    gone: Arc<AtomicBool>,
-    reader: JoinHandle<()>,
-}
-
-/// A UDP ASSOCIATE: the host relay socket, and a dialer socket per
-/// destination the client has sent to.
+/// A UDP ASSOCIATE: the host relay socket the client talks to, and the
+/// dialer's sockets the datagrams go on to their destinations from.
 struct Assoc {
     inner: Arc<Inner>,
     relay: UdpSocket,
@@ -742,10 +738,19 @@ struct Assoc {
     /// The client's UDP endpoint, pinned by its first valid datagram:
     /// where replies go, and the only source taken after.
     client: Mutex<Option<SocketAddr>>,
-    dests: Mutex<HashMap<SocketAddr, Dest>>,
+    /// The outbound sockets, IPv4's then IPv6's, each opened when the
+    /// client first sends to that family. One for every destination, so
+    /// that all see the same source port, as from the client's own socket.
+    out: Mutex<[Option<Arc<dyn DatagramSocket>>; 2]>,
+    /// The endpoints the client has sent to, and when it last did. Replies
+    /// from anyone else are dropped, as a NAT with address and port
+    /// dependent filtering (RFC 4787 §5) drops them: a relay that passed
+    /// on whatever reached its port would let anyone who learnt it send to
+    /// the client.
+    peers: Mutex<HashMap<SocketAddr, Instant>>,
     names: Mutex<HashMap<(String, u16), SocketAddr>>,
-    /// Readers of evicted destinations, joined at teardown.
-    retired: Mutex<Vec<JoinHandle<()>>>,
+    /// The outbound sockets' readers, joined at teardown.
+    readers: Mutex<Vec<JoinHandle<()>>>,
     done: AtomicBool,
 }
 
@@ -787,14 +792,28 @@ impl Assoc {
         if hdr.frag != 0 {
             return;
         }
-        let Some(dst) = self.resolve(&hdr.target) else {
+        // An IPv4-mapped destination is sent to as IPv4, so that it needs
+        // no dual-stack socket, and its replies match it.
+        let Some(dst) = self.resolve(&hdr.target).map(canonical) else {
             return;
         };
         self.client.lock().unwrap().get_or_insert(src);
-        let Some(conn) = self.dest(dst) else {
+        let Some(sock) = self.outbound(dst.is_ipv6()) else {
             return;
         };
-        let _ = conn.send(&dgram[off..]);
+        self.allow(dst);
+        let _ = sock.send_to(&dgram[off..], dst);
+    }
+
+    /// Take replies from `dst` from now on.
+    fn allow(&self, dst: SocketAddr) {
+        let mut peers = self.peers.lock().unwrap();
+        if peers.len() >= MAX_UDP_PEERS && !peers.contains_key(&dst) {
+            if let Some(oldest) = peers.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
+                peers.remove(&oldest);
+            }
+        }
+        peers.insert(dst, Instant::now());
     }
 
     fn resolve(&self, target: &TargetAddr) -> Option<SocketAddr> {
@@ -807,68 +826,75 @@ impl Assoc {
         }
         let a = *resolve(&self.inner, target).ok()?.first()?;
         let mut names = self.names.lock().unwrap();
-        // Bounded like the destinations, and for the same reason.
-        if names.len() >= MAX_UDP_DESTS {
+        // A client sending to ever new names must not grow this without
+        // bound.
+        if names.len() >= MAX_UDP_NAMES {
             names.clear();
         }
         names.insert(key, a);
         Some(a)
     }
 
-    /// The socket for `dst`, opening it (and its reader) on first use.
-    fn dest(self: &Arc<Self>, dst: SocketAddr) -> Option<Arc<dyn Datagram>> {
-        let mut dests = self.dests.lock().unwrap();
-        if let Some(d) = dests.get_mut(&dst) {
-            d.last = Instant::now();
-            return Some(d.conn.clone());
+    /// The outbound socket for one family, opening it (and its reader) on
+    /// first use. Only the relay thread calls this.
+    fn outbound(self: &Arc<Self>, v6: bool) -> Option<Arc<dyn DatagramSocket>> {
+        let mut out = self.out.lock().unwrap();
+        let slot = &mut out[usize::from(v6)];
+        if let Some(s) = slot {
+            return Some(s.clone());
         }
-        if dests.len() >= MAX_UDP_DESTS {
-            let oldest = dests.iter().min_by_key(|(_, d)| d.last).map(|(k, _)| *k)?;
-            let d = dests.remove(&oldest)?;
-            d.gone.store(true, Ordering::Release);
-            self.retired.lock().unwrap().push(d.reader);
-        }
-        let conn: Arc<dyn Datagram> = Arc::from(self.inner.dialer.dial_udp(dst).ok()?);
-        conn.set_read_timeout(Some(POLL)).ok()?;
-        let gone = Arc::new(AtomicBool::new(false));
+        let any: IpAddr = if v6 {
+            Ipv6Addr::UNSPECIFIED.into()
+        } else {
+            Ipv4Addr::UNSPECIFIED.into()
+        };
+        let sock: Arc<dyn DatagramSocket> = Arc::from(self.inner.dialer.bind_udp(any).ok()?);
+        sock.set_read_timeout(Some(POLL)).ok()?;
         let reader = {
-            let (assoc, conn, gone) = (self.clone(), conn.clone(), gone.clone());
+            let (assoc, sock) = (self.clone(), sock.clone());
             thread::Builder::new()
-                .name("socks-udp-dest".into())
-                .spawn(move || assoc.read_dest(&*conn, dst, &gone))
+                .name("socks-udp-out".into())
+                .spawn(move || assoc.read_replies(&*sock))
                 .ok()?
         };
-        dests.insert(
-            dst,
-            Dest {
-                conn: conn.clone(),
-                last: Instant::now(),
-                gone,
-                reader,
-            },
-        );
-        Some(conn)
+        self.readers.lock().unwrap().push(reader);
+        *slot = Some(sock.clone());
+        Some(sock)
     }
 
-    /// Forward what `dst` sends back to the client, headed with its address.
-    fn read_dest(&self, conn: &dyn Datagram, dst: SocketAddr, gone: &AtomicBool) {
+    /// Forward what the destinations send back to the client, each headed
+    /// with its sender's address.
+    fn read_replies(&self, sock: &dyn DatagramSocket) {
         let mut buf = vec![0u8; 65536];
         let mut out = Vec::with_capacity(65536 + 22);
-        while !self.finished() && !gone.load(Ordering::Acquire) {
-            let n = match conn.recv(&mut buf) {
-                Ok(n) => n,
-                Err(e) if timed_out(&e) || e.kind() == io::ErrorKind::ConnectionRefused => {
+        while !self.finished() {
+            let (n, src) = match sock.recv_from(&mut buf) {
+                Ok(r) => r,
+                // A refusal of an earlier datagram (Windows reports one on
+                // an unconnected socket as a reset) concerns one
+                // destination; the socket carries on for the rest.
+                Err(e)
+                    if timed_out(&e)
+                        || matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                        ) =>
+                {
                     continue;
                 }
                 Err(_) => return,
             };
+            let src = canonical(src);
+            if !self.peers.lock().unwrap().contains_key(&src) {
+                continue;
+            }
             let Some(client) = *self.client.lock().unwrap() else {
                 continue;
             };
             out.clear();
             let hdr = UdpHeader {
                 frag: 0,
-                target: TargetAddr::Ip(dst),
+                target: TargetAddr::Ip(src),
             };
             if hdr.encode(&mut out).is_ok() {
                 out.extend_from_slice(&buf[..n]);

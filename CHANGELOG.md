@@ -19,6 +19,23 @@ semantic versioning once it reaches 1.0.
   formats.
 - `vclient::Client` implements `socks::Dialer` when `vclient` is enabled
   alongside `socks`; `socks::HostDialer` dials with host sockets.
+- A UDP association relays through one outbound socket per address family,
+  from `Dialer::bind_udp` (an unconnected `socks::DatagramSocket`), so every
+  destination sees the same source port, as DNS, QUIC, STUN and games
+  expect, and no thread is kept per destination. Replies are taken only from
+  endpoints the client has sent to. This replaces the per-destination
+  `Dialer::dial_udp` and the `socks::Datagram` trait of the earlier
+  development snapshot.
+
+### Added — vclient
+
+- `Client::bind_udp(port)` opens an unconnected `vclient::UdpSocket` at the
+  client's addresses in both families (port 0 for an ephemeral one), with
+  `send_to`, `recv_from`, read timeouts and non-blocking mode; dropping or
+  `close`-ing it releases the port. Inbound datagrams go to a `UdpConn`
+  matching their 4-tuple first, then to the socket bound to their port.
+  Connected and unconnected sockets share one port space. `UdpConn` is
+  unchanged.
 
 ### Added — L2TP
 
