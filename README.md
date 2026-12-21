@@ -35,9 +35,10 @@ With Rust 1.89 or newer, add the features you need to `Cargo.toml`.
 pktkit = { git = "https://github.com/KarpelesLab/pktkit-rs", branch = "master", features = ["vclient"] }
 ```
 
-This selects the development version with TCP snapshots. For the published
-0.1.12 API use `pktkit = "0.1.12"` for core packet types or enable individual
-features. The default feature set has no dependencies.
+This selects the development version, which has everything described here,
+including the unreleased `socks`, `l2tp`, `ppp`, `ipsec`, `spec` and `cli`
+features. The latest release is `pktkit = "0.1.14"`. The default feature set
+has no dependencies.
 
 ## Features
 
@@ -80,13 +81,13 @@ features. The default feature set has no dependencies.
 | `wg`         | WireGuard tunnel (Noise IK + transport)                                       |
 | `ovpn`       | OpenVPN server with TLS control, AES and ChaCha20-Poly1305                    |
 | `socks`      | SOCKS4/4a/5 server on a host port, dialing out through a virtual network      |
-| `l2tp`       | L2TPv2 client (LAC): control channel and a PPP session over UDP               |
-| `ppp`        | PPP client engine (LCP, PAP/CHAP-MD5/MS-CHAPv2, IPCP) as an L3 device         |
+| `l2tp`       | L2TPv2 client (LAC): control channel and one PPP session, over UDP or IPsec  |
+| `ppp`        | PPP client (LCP, PAP/CHAP-MD5/MS-CHAPv2, IPCP) as an L3 device; MPPE keys     |
 | `ipsec`      | IPsec client for L2TP/IPsec: IKEv1 PSK + ESP in UDP (NAT-T), userspace only   |
 | `l2tp-vpn`   | `l2tp` + `ppp` + `ipsec`: `l2tp::Vpn`, the L2TP/IPsec client as one L3 device ([below](#l2tpipsec-vpn-client)) |
 | `spec`       | TOML topology spec files: parse, validate, build ([below](#topology-spec-files-and-the-pktkit-binary)) |
-| `cli`        | The `pktkit` binary, with every device type a spec can name                  |
-| `full`       | All of the above                                                              |
+| `cli`        | The `pktkit` binary: `spec` plus every device and service type it can build   |
+| `full`       | All of the above (`fuzzing`, a test-only hook, is not included)               |
 
 `full` builds on every platform. `xdp` and `afxdp` are Linux kernel interfaces
 with no analogue elsewhere, so those two modules are simply absent off Linux
@@ -171,9 +172,11 @@ sockets there, so the crate works as a sans-I/O stack that the embedder drives:
   socket-owning `wg::Server` / `wg::Adapter` and `ovpn::Server` /
   `ovpn::Adapter`. `vclient`'s `Resolver` and HTTP client are also absent, and
   so are `vclient`'s blocking `dial_tcp`, `dial_tcp_with_data` and
-  `serve_with_done`. The sans-I/O
-  cores (`wg::Handler`, `ovpn::Peer`, `nat`, `vtcp`, the codecs) are all
-  there.
+  `serve_with_done`. So are the SOCKS server and dialers (`socks::codec`
+  stays), `l2tp::UdpTransport` and `l2tp::Vpn`, `ipsec::Client`, and
+  `spec`'s builder (parsing and validating a spec still work). The sans-I/O
+  cores (`wg::Handler`, `ovpn::Peer`, `ipsec::Session`, `l2tp::Client`,
+  `ppp::Ppp`, `nat`, `vtcp`, the codecs) are all there.
 - **Nothing blocks.** `vclient`'s `TcpConn`, `UdpConn`, `UdpSocket` and `Listener` return
   `ErrorKind::WouldBlock` where they would have waited. Open connections with
   `Client::dial_tcp_nonblocking` and check `TcpConn::poll_connect`.
@@ -185,6 +188,8 @@ sockets there, so the crate works as a sans-I/O stack that the embedder drives:
   `L2Adapter::tick` (DHCP retransmission, renewal and expiry),
   `wg::Handler::poll_timers` and `maintenance` (use `next_timer_deadline`),
   and `ovpn::Peer::tick` for control retransmissions, keepalives and rekeying.
+  `l2tp::Client::tick` and `ppp::Ppp::tick` run the L2TP and PPP timers;
+  `ipsec::Session` takes the time with every call.
   Drive `nat::Nat::tick` when `next_deadline` is due even on a quiet UPnP
   connection. Idle NAT mappings also expire as traffic passes through.
 
@@ -198,7 +203,7 @@ const imports = {
     now_ms: () => performance.now(), // monotonic clock, used by every timer
     unix_ms: () => Date.now(),       // wall clock: pcap timestamps, WireGuard TAI64N, RNG seeding
   },
-  purecrypto: {                      // `wg` / `ovpn` only
+  purecrypto: {                      // `wg`, `ovpn`, `ppp` and `ipsec` only
     random_get: (ptr, len) =>
       crypto.getRandomValues(new Uint8Array(memory.buffer, ptr, len)),
   },
@@ -212,7 +217,8 @@ there.
 with std's `RandomState`, which on `wasm32-unknown-unknown` has no entropy
 source and can be guessed. Keep Fast Open off there if peers may be hostile:
 a forged cookie would have the stack answer SYN data for an address the
-sender does not own.
+sender does not own. `l2tp` draws its tunnel IDs and authentication
+challenges from the same source.
 
 ### Dependency policy
 
@@ -221,11 +227,12 @@ The library uses the following dependencies.
 - The Rust standard library
 - `libc` (only when `tuntap`, `afpacket`, `xdp` or `afxdp` is enabled)
 - [`purecrypto`](https://crates.io/crates/purecrypto) for every piece of
-  cryptography including TLS, enabled by `wg`, `ovpn` or `https`.
+  cryptography including TLS, enabled by `wg`, `ovpn`, `https`, `ipsec`,
+  `ppp` or `l2tp` (MD5, for tunnel authentication).
 
 The all-feature dependency tree has two direct dependencies and no
-transitive ones. The core, `pcap`, `impair`, `vtcp` and `vclient` are
-std-only. CI checks the resolved default and all-feature trees and runs
+transitive ones. The core, `pcap`, `impair`, `vtcp`, `vclient`, `socks` and
+`spec` are std-only. CI checks the resolved default and all-feature trees and runs
 `cargo-deny` for advisories, licences and source restrictions.
 
 ## Usage
@@ -670,7 +677,8 @@ let cfg = Config::new("eth0")
 
 ## Topology spec files and the `pktkit` binary
 
-Describe a topology in TOML and run it without writing Rust:
+The `pktkit` binary (feature `cli`) builds a whole topology from a TOML file
+and runs it until Ctrl-C, without writing Rust:
 
 ```toml
 [[device]]
@@ -696,6 +704,7 @@ target = "127.0.0.1:8000"
 cargo build --release --features cli
 target/release/pktkit check topology.toml    # validate; print the resolved graph
 target/release/pktkit run -v topology.toml   # run until Ctrl-C
+target/release/pktkit types [TYPE]           # the types this build has, or one type's keys
 ```
 
 Devices (`l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`, `tun`,
@@ -704,19 +713,36 @@ services (`tcp-forward`, `socks5`) run on a `vclient`; an L3
 device meeting an L2 one gets an `l2adapter` implicitly. The whole file is
 checked before anything is built, and errors point at `line:column` with a
 "did you mean" where one fits. The parser is hand-written, so the `spec`
-feature adds no dependency. From Rust, `Spec::parse(src)?.build()?`
-returns a `Topology` whose devices you can drive directly.
+feature adds no dependency. From Rust, `Spec::from_file(path)?.build()?`
+(or `Spec::parse(src)?`) returns a `Topology` whose devices you can drive
+directly.
 
 Passwords and keys need not sit in the file: every secret key takes
 `{ file = "path" }` (relative to the spec) or `{ env = "VAR" }` instead of
-an inline string, read only when the topology is built. Nothing printed
-shows a secret's value, and on unix pktkit warns when a spec holding inline
-secrets, or a secret file, is readable by other users.
+an inline string, read only when the topology is built, so `pktkit check`
+works without them. Nothing printed shows a secret's value, and on unix
+pktkit warns when a spec holding inline secrets, or a secret file, is
+readable by other users.
+
+The scenario the VPN and SOCKS pieces were built for is
+[`examples/topology/l2tp-socks.toml`](examples/topology/l2tp-socks.toml):
+an `l2tp` device dials an L2TP/IPsec server (IPsec, L2TP and PPP in
+userspace, unprivileged), a `nat` takes the address the server assigns as
+its outside, and a `socks5` service on `127.0.0.1:1080` dials from a
+`vclient` behind that NAT, resolving names with the DNS servers the VPN
+hands out, through the tunnel. `curl --socks5-hostname 127.0.0.1:1080 …`
+then reaches the internet as the VPN's client, and QEMU VMs on the same LAN
+get addresses by DHCP and the VPN as their gateway.
 
 The format and every type's keys are in [`docs/spec.md`](docs/spec.md);
 [`examples/topology/`](examples/topology) has runnable examples, including
-a QEMU VM LAN with DHCP and NAT, a WireGuard server, and a LAN whose
-internet gateway is an L2TP/IPsec VPN, entered through a SOCKS5 proxy.
+a QEMU VM LAN with DHCP and NAT and a WireGuard server. The IPsec, L2TP
+and PPP clients, `l2tp::Vpn`, and `pktkit run` on `l2tp-socks.toml` with
+curl through its proxy are tested in CI
+([`l2tp-interop.yml`](.github/workflows/l2tp-interop.yml)) against real
+strongSwan, xl2tpd and pppd servers (PAP, CHAP-MD5 and MS-CHAPv2, Main and
+Aggressive Mode, reconnects); [`interop/l2tp/`](interop/l2tp) has the
+server setup.
 
 ## Measuring performance
 
@@ -757,6 +783,10 @@ The API is under active development.
   the negotiated mode.
 - The [WireGuard interoperability test](interop/README.md) exchanges
   packets with wireguard-go in both directions, with and without a preshared key.
+- The [L2TP/IPsec interop job](.github/workflows/l2tp-interop.yml) runs the
+  `ipsec`, `l2tp` and `ppp` clients, `l2tp::Vpn` and the `pktkit` binary
+  against strongSwan, xl2tpd and pppd on every push to master and pull
+  request.
 - With OpenVPN 2.6 installed, run
   `cargo test --features ovpn --lib openvpn_client_interop -- --ignored`
   to exercise all three control modes against an independent client.
