@@ -157,3 +157,40 @@ For reading the old code, and for the parts of it still worth bringing over.
   reliable transport via `purecrypto::tls::Connection` (sans-I/O: `feed` /
   `pop` / `send` / `recv`). The TLS config is supplied by the caller and needs
   both an identity and an explicit `.rng(...)` entropy source.
+- **socks**: pure std; the outbound side is always a `socks::Dialer`, so
+  the server never touches host sockets for targets itself (`HostDialer` is
+  just another dialer). A UDP association relays from *one* outbound socket
+  (per family, or one for both via `bind_udp_dual`): never a socket per
+  destination, which would change the source port DNS/QUIC/STUN rely on.
+  Names resolve through the dialer by default; don't add host lookups.
+- **ipsec**: client only, IKEv1 PSK + transport-mode ESP. It always forces
+  NAT-T (a NAT-D hash for our side that cannot match) because userspace
+  can't send raw ESP (IP proto 50); never add a non-encapsulated path. Both
+  NAT-T dialects matter: RFC (encapsulation mode 4) and draft (61444),
+  picked from the server's vendor IDs. The selectors are UDP 1701 on both
+  sides. The inner UDP checksum is 0 over IPv4 on purpose (RFC 3948
+  §3.1.2). `Session` is sans-I/O and builds on wasm; `Client` is the socket
+  driver.
+- **l2tp / ppp / Vpn**: `l2tp::Client` and `ppp::Ppp` don't own sockets;
+  they're wired through `Transport` / `set_lower_output` so the same code
+  runs over UDP or inside ESP. PPP is client-only, IPv4-only, no CCP/MPPE
+  encryption (the `mschap` MPPE key helpers take an explicit `Role`; one
+  end's send key is the other's receive key). `l2tp::Vpn` callbacks run on
+  its supervisor thread and must be able to call `disconnect` or drop the
+  last `Arc` without deadlocking: keep that property in any change.
+- **Interop for ipsec/l2tp/ppp** is verified only in
+  `.github/workflows/l2tp-interop.yml` against real strongSwan, xl2tpd and
+  pppd (`interop/l2tp/`). The in-tree fake responders/LNS are for state
+  machine tests: a fake that agrees with us proves nothing about
+  interoperability. Wire-format changes need that job green, and new
+  known-answer tests from the RFCs (2759, 3079) or an independent source,
+  never vectors produced by our own code.
+- **spec / cli**: the TOML parser is hand-written (no deps; don't add a
+  TOML crate). One file per type in `src/spec/types/` plus a registry line;
+  validation, hints and implicit `l2adapter`s come from the framework, so a
+  type only declares keys and builds. Secret keys (`Kind::Secret` /
+  `SecretKey`) take inline / `{ file }` / `{ env }` and are read at build
+  time, never at parse time, so `pktkit check` works without them. Spec
+  secrets never appear in output: errors, `Debug`, `Display` and `check`
+  show only the source. When adding or changing keys, update
+  `docs/spec.md` and check it against `pktkit types <TYPE>`.
