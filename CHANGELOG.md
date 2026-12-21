@@ -53,7 +53,10 @@ semantic versioning once it reaches 1.0.
   Echo keepalives, Protocol-/Code-Reject), PAP, CHAP-MD5 and MS-CHAPv2 client
   authentication (with authenticator-response verification and the RFC 2759
   known-answer test), and IPCP with address assignment and RFC 1877 DNS
-  servers. `ppp::mschap` also exposes the RFC 3079 MPPE key derivation.
+  servers. `ppp::mschap` also exposes the RFC 3079 MPPE key derivation:
+  the master key, the send and receive start keys for an explicit
+  client or server `Role`, and the 40/56/128-bit initial session keys,
+  checked against every RFC 3079 sample.
 
 ### Added — pktkit binary and spec files
 

@@ -1,8 +1,10 @@
 //! MS-CHAPv2 (RFC 2759) and the MPPE key derivation built on it (RFC 3079).
 //!
-//! The function names follow the pseudocode of RFC 2759 §8 so each can be
-//! checked against the RFC side by side; the known-answer vectors of
-//! RFC 2759 §9.2 and RFC 3079 §3.5.3 are in the tests.
+//! The function names follow the pseudocode of RFC 2759 §8 and RFC 3079
+//! §3.4 so each can be checked against the RFC side by side; the
+//! known-answer vectors of RFC 2759 §9.2 and RFC 3079 §2.5 and §3.5 are in
+//! the tests. MPPE keys are per [`Role`]: one end's send key is the other's
+//! receive key.
 
 use purecrypto::cipher::{BlockCipher64, Des};
 use purecrypto::hash::{Digest, Sha1, md4};
@@ -150,37 +152,154 @@ fn nibble(c: u8) -> Option<u8> {
     }
 }
 
-/// `GetMasterKey` (RFC 3079 §3.4).
+/// RFC 3079 §3.4, `Magic1`.
+const MPPE_MAGIC1: &[u8] = b"This is the MPPE Master Key";
+/// RFC 3079 §3.4, `Magic2`: the client's send key, the server's receive key.
+const MPPE_MAGIC2: &[u8] =
+    b"On the client side, this is the send key; on the server side, it is the receive key.";
+/// RFC 3079 §3.4, `Magic3`: the client's receive key, the server's send key.
+const MPPE_MAGIC3: &[u8] =
+    b"On the client side, this is the receive key; on the server side, it is the send key.";
+/// RFC 3079 §3.4 `SHSpad1` and `SHSpad2` (RFC 3078 §7.3 `SHApad1`/`SHApad2`).
+const SHS_PAD1: [u8; 40] = [0x00; 40];
+const SHS_PAD2: [u8; 40] = [0xf2; 40];
+
+/// `GetMasterKey` (RFC 3079 §3.4). Both ends derive the same master key:
+/// `password_hash_hash` is [`hash_nt_password_hash`] of the client's
+/// password hash, `nt_response` the NT-Response of the first MS-CHAPv2
+/// Response.
 pub fn mppe_master_key(password_hash_hash: &[u8; 16], nt_response: &[u8; 24]) -> [u8; 16] {
     let mut h = Sha1::new();
     h.update(password_hash_hash);
     h.update(nt_response);
-    h.update(b"This is the MPPE Master Key");
+    h.update(MPPE_MAGIC1);
     let d = h.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&d[..16]);
     out
 }
 
-/// `GetAsymmetricStartKey` (RFC 3079 §3.4) for the client side, 128-bit
-/// keys: returns `(send_key, receive_key)`.
-pub fn mppe_client_keys(master_key: &[u8; 16]) -> ([u8; 16], [u8; 16]) {
-    const SEND: &[u8] =
-        b"On the client side, this is the send key; on the server side, it is the receive key.";
-    const RECV: &[u8] =
-        b"On the client side, this is the receive key; on the server side, it is the send key.";
-    let derive = |magic: &[u8]| {
-        let mut h = Sha1::new();
-        h.update(master_key);
-        h.update(&[0u8; 40]);
-        h.update(magic);
-        h.update(&[0xf2u8; 40]);
-        let d = h.finalize();
-        let mut out = [0u8; 16];
-        out.copy_from_slice(&d[..16]);
-        out
+/// Which end of the link MPPE keys are derived for. RFC 3079 calls the
+/// authenticator the server and the peer that authenticates the client,
+/// whichever placed the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The authenticating peer: the end that sent the MS-CHAPv2 Response.
+    Client,
+    /// The authenticator: the end that sent the Challenge.
+    Server,
+}
+
+/// `GetAsymetricStartKey` (RFC 3079 §3.4), 16 bytes of it. A 40- or 56-bit
+/// session uses the first 8.
+///
+/// The send key of one end is the receive key of the other: the client
+/// sends with `Magic2` and receives with `Magic3`, the server the reverse,
+/// as the constants' own text says, and as Linux pppd (`mppe_set_chapv2`,
+/// called with `IsServer` set only when authenticating the peer) does.
+pub fn get_asymmetric_start_key(master_key: &[u8; 16], is_send: bool, is_server: bool) -> [u8; 16] {
+    let magic = if is_send == is_server {
+        MPPE_MAGIC3
+    } else {
+        MPPE_MAGIC2
     };
-    (derive(SEND), derive(RECV))
+    let mut h = Sha1::new();
+    h.update(master_key);
+    h.update(&SHS_PAD1);
+    h.update(magic);
+    h.update(&SHS_PAD2);
+    let d = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// The two master session keys of one end of the link (RFC 3079 §3.1–3.3,
+/// `MasterSendKey` and `MasterReceiveKey`): 16 bytes each, of which a 40-
+/// or 56-bit session uses the first 8.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MppeStartKeys {
+    /// What this end encrypts with: the other end's `recv`.
+    pub send: [u8; 16],
+    /// What this end decrypts with: the other end's `send`.
+    pub recv: [u8; 16],
+}
+
+impl core::fmt::Debug for MppeStartKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // Key material stays out of logs.
+        f.debug_struct("MppeStartKeys").finish_non_exhaustive()
+    }
+}
+
+/// The master send and receive keys for `role`.
+///
+/// RFC 3079 §3.1–3.3 spell the derivation out for the server alone
+/// (`IsServer` is `TRUE` in each call), and its §3.5 samples follow suit:
+/// their `SendStartKey` is the server's send key, which is the client's
+/// receive key.
+pub fn mppe_start_keys(master_key: &[u8; 16], role: Role) -> MppeStartKeys {
+    let server = role == Role::Server;
+    MppeStartKeys {
+        send: get_asymmetric_start_key(master_key, true, server),
+        recv: get_asymmetric_start_key(master_key, false, server),
+    }
+}
+
+/// An MPPE session key strength (RFC 3078 §2, the L, M and S bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MppeStrength {
+    /// 40-bit: an 8-byte key with its first three bytes fixed.
+    Bits40,
+    /// 56-bit: an 8-byte key with its first byte fixed.
+    Bits56,
+    /// 128-bit: a 16-byte key.
+    Bits128,
+}
+
+impl MppeStrength {
+    /// The key length in bytes: 8, or 16 for 128-bit.
+    pub fn key_len(self) -> usize {
+        match self {
+            MppeStrength::Bits40 | MppeStrength::Bits56 => 8,
+            MppeStrength::Bits128 => 16,
+        }
+    }
+}
+
+/// `GetNewKeyFromSHA` (RFC 3078 §7.3): SHA-1 over the start key and the
+/// current session key, each padded, truncated to `out`'s length, which
+/// must be no longer than either key.
+pub fn get_new_key_from_sha(start_key: &[u8], session_key: &[u8], out: &mut [u8]) {
+    let n = out.len();
+    let mut h = Sha1::new();
+    h.update(&start_key[..n]);
+    h.update(&SHS_PAD1);
+    h.update(&session_key[..n]);
+    h.update(&SHS_PAD2);
+    out.copy_from_slice(&h.finalize()[..n]);
+}
+
+/// Weaken a 40- or 56-bit key to its nominal strength by fixing its
+/// leading bytes (RFC 3079 §3.1, §3.2; RFC 3078 §7.3 does the same after
+/// each rekey). A 128-bit key is left alone.
+pub fn reduce_session_key(key: &mut [u8], strength: MppeStrength) {
+    match strength {
+        MppeStrength::Bits40 => key[..3].copy_from_slice(&[0xd1, 0x26, 0x9e]),
+        MppeStrength::Bits56 => key[0] = 0xd1,
+        MppeStrength::Bits128 => {}
+    }
+}
+
+/// The initial session key for one direction (RFC 3079 §3.1–3.3):
+/// `GetNewKeyFromSHA` of the master key for that direction with itself,
+/// reduced to `strength`. `start_key` is a [`MppeStartKeys`] field; the
+/// result is [`MppeStrength::key_len`] bytes, the RC4 key.
+pub fn mppe_initial_session_key(start_key: &[u8; 16], strength: MppeStrength) -> Vec<u8> {
+    let mut key = vec![0u8; strength.key_len()];
+    get_new_key_from_sha(start_key, start_key, &mut key);
+    reduce_session_key(&mut key, strength);
+    key
 }
 
 #[cfg(test)]
@@ -244,9 +363,40 @@ mod tests {
         );
     }
 
-    /// RFC 3079 §3.5.3.
+    /// RC4, only to check the RFC 3079 sample ciphertexts with: MPPE's
+    /// cipher is out of scope here, and purecrypto has none.
+    fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut st: Vec<u8> = (0..=255).collect();
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(st[i]).wrapping_add(key[i % key.len()]);
+            st.swap(i, j as usize);
+        }
+        let (mut i, mut j) = (0u8, 0u8);
+        data.iter()
+            .map(|b| {
+                i = i.wrapping_add(1);
+                j = j.wrapping_add(st[i as usize]);
+                st.swap(i as usize, j as usize);
+                b ^ st[st[i as usize].wrapping_add(st[j as usize]) as usize]
+            })
+            .collect()
+    }
+
+    /// RFC 3079 §3.5's `SendStartKey128`, whose first 8 bytes are also its
+    /// `SendStartKey40` and `SendStartKey56`.
+    const SERVER_SEND_START: &str = "8B 7C DC 14 9B 99 3A 1B A1 18 CB 15 3F 56 DC CB";
+
+    /// RFC 3079 §3.5.1–3.5.3, from the master key to the sample
+    /// ciphertexts, for every strength.
+    ///
+    /// The samples give one direction: §3.1–3.3 derive the keys with
+    /// `IsServer = TRUE`, so `SendStartKey` is the server's send key, and
+    /// by the swap in `GetAsymetricStartKey` the client's receive key. The
+    /// other direction has no sample; it is checked against the same
+    /// pseudocode with the roles reversed, and against `Magic2` directly.
     #[test]
-    fn rfc3079_master_key() {
+    fn rfc3079_known_answers() {
         let nt: [u8; 24] = arr(NT_RESP);
         let hh = hash_nt_password_hash(&nt_password_hash("clientPass"));
         let mk = mppe_master_key(&hh, &nt);
@@ -254,13 +404,71 @@ mod tests {
             mk.to_vec(),
             hex("FD EC E3 71 7A 8C 83 8C B3 88 E5 27 AE 3C DD 31")
         );
-        // The RFC's "SendStartKey128" sample is the authenticator's send
-        // key (Magic3 in §3.4), so it is what the client receives with.
-        let (send, recv) = mppe_client_keys(&mk);
-        assert_eq!(
-            recv.to_vec(),
-            hex("8B 7C DC 14 9B 99 3A 1B A1 18 CB 15 3F 56 DC CB")
+
+        let server = mppe_start_keys(&mk, Role::Server);
+        let client = mppe_start_keys(&mk, Role::Client);
+        assert_eq!(server.send.to_vec(), hex(SERVER_SEND_START));
+        assert_eq!(client.recv.to_vec(), hex(SERVER_SEND_START));
+        // The unsampled direction: the client's send key is the server's
+        // receive key, Magic2's digest, and not the sampled one.
+        assert_eq!(client.send, server.recv);
+        assert_ne!(client.send, server.send);
+        let mut h = Sha1::new();
+        h.update(&mk);
+        h.update(&[0u8; 40]);
+        h.update(
+            b"On the client side, this is the send key; on the server side, it is the receive key.",
         );
-        assert_ne!(send, recv);
+        h.update(&[0xf2u8; 40]);
+        assert_eq!(client.send[..], h.finalize()[..16]);
+        // The RFC's four calls, by their flags.
+        assert_eq!(get_asymmetric_start_key(&mk, true, true), server.send);
+        assert_eq!(get_asymmetric_start_key(&mk, false, true), server.recv);
+        assert_eq!(get_asymmetric_start_key(&mk, true, false), client.send);
+        assert_eq!(get_asymmetric_start_key(&mk, false, false), client.recv);
+
+        // Step 5 and the sample message of each section. §3.5.2 labels its
+        // message `rc4(SendSessionKey40, ...)`, but it is the 56-bit key
+        // that produces it, and its last byte is printed as 58 where RC4
+        // gives B8 (PyCryptodome's ARC4 agrees; the RFC has no erratum
+        // for it). The session key itself matches the RFC exactly.
+        for (strength, session, cipher) in [
+            (
+                MppeStrength::Bits40,
+                "D1 26 9E C4 9F A6 2E 3E",
+                "92 91 37 91 7E 58 03 D6 68 D7 58 98",
+            ),
+            (
+                MppeStrength::Bits56,
+                "D1 5C 00 C4 9F A6 2E 3E",
+                "3F 10 68 33 FA 44 8D A8 42 BC 57 B8",
+            ),
+            (
+                MppeStrength::Bits128,
+                "40 5C B2 24 7A 79 56 E6 E2 11 00 7A E2 7B 22 D4",
+                "81 84 83 17 DF 68 84 62 72 FB 5A BE",
+            ),
+        ] {
+            let key = mppe_initial_session_key(&server.send, strength);
+            assert_eq!(key, hex(session), "{strength:?}");
+            assert_eq!(mppe_initial_session_key(&client.recv, strength), key);
+            assert_eq!(rc4(&key, b"test message"), hex(cipher), "{strength:?}");
+        }
+    }
+
+    /// RFC 3079 §2.5.1 and §2.5.2 reduce one LM-derived key to 40 and 56
+    /// bits, which checks the reduction on a key of its own.
+    #[test]
+    fn rfc3079_key_reduction() {
+        let get_key = hex("d8 08 01 53 8c ec 4a 08");
+        let mut k40 = get_key.clone();
+        reduce_session_key(&mut k40, MppeStrength::Bits40);
+        assert_eq!(k40, hex("d1 26 9e 53 8c ec 4a 08"));
+        let mut k56 = get_key.clone();
+        reduce_session_key(&mut k56, MppeStrength::Bits56);
+        assert_eq!(k56, hex("d1 08 01 53 8c ec 4a 08"));
+        let mut k128 = get_key.clone();
+        reduce_session_key(&mut k128, MppeStrength::Bits128);
+        assert_eq!(k128, get_key);
     }
 }
