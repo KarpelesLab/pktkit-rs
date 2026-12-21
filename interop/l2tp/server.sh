@@ -15,7 +15,8 @@
 #   sudo interop/l2tp/server.sh stop <xl2tpd|ipsec|echo>
 #   sudo interop/l2tp/server.sh logs         # print every server log
 #
-# Debian/Ubuntu packages: strongswan strongswan-starter xl2tpd ppp.
+# Debian/Ubuntu packages: strongswan strongswan-starter
+# libstrongswan-standard-plugins (3DES, via openssl) xl2tpd ppp.
 set -eu
 
 NS=pktkit

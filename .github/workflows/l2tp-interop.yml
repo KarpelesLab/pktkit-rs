@@ -32,7 +32,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            strongswan strongswan-starter strongswan-charon xl2tpd ppp
+            strongswan strongswan-starter strongswan-charon \
+            libstrongswan-standard-plugins xl2tpd ppp
           ipsec --version
           xl2tpd -v 2>&1 || true
           pppd --version 2>&1 || true
