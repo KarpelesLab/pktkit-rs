@@ -65,11 +65,26 @@ pub fn type_summaries() -> impl Iterator<Item = (&'static str, &'static str, &'s
     })
 }
 
-/// The keys of type `name`: `(key, required, help)`. `None` for a type
-/// this build lacks.
-pub fn type_keys(name: &str) -> Option<impl Iterator<Item = (&'static str, bool, &'static str)>> {
+/// The keys of type `name` as `(key, required, help)`, keys of nested
+/// tables as `outer.inner`. `None` for a type this build lacks.
+pub fn type_keys(name: &str) -> Option<Vec<(String, bool, &'static str)>> {
+    fn walk(
+        prefix: &str,
+        fields: &'static [schema::Field],
+        out: &mut Vec<(String, bool, &'static str)>,
+    ) {
+        for f in fields {
+            let key = format!("{prefix}{}", f.name);
+            out.push((key.clone(), f.required, f.help));
+            if let schema::Kind::Table(inner) | schema::Kind::Tables(inner) = f.kind {
+                walk(&format!("{key}."), inner, out);
+            }
+        }
+    }
     let t = types::REGISTRY.iter().find(|t| t.name == name)?;
-    Some(t.fields.iter().map(|f| (f.name, f.required, f.help)))
+    let mut out = Vec::new();
+    walk("", t.fields, &mut out);
+    Some(out)
 }
 
 #[cfg(test)]

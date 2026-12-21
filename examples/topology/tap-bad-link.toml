@@ -1,0 +1,32 @@
+# Bridge a TAP interface to a virtual host over a lossy, slow link.
+# Needs CAP_NET_ADMIN (TAP). Configure the OS side afterwards:
+#
+#   sudo pktkit run -v examples/topology/tap-bad-link.toml &
+#   sudo ip addr add 172.16.0.1/24 dev pktkit0 && sudo ip link set pktkit0 up
+#   ping 172.16.0.2
+
+[[device]]
+name = "lan"
+type = "l2hub"
+
+[[device]]
+name = "tap"
+type = "tap"
+ifname = "pktkit0"
+connect = "lan"
+
+[[device]]
+name = "host"
+type = "vclient"
+address = "172.16.0.2/24"
+gateway = "172.16.0.1"
+
+[[device]]
+name = "badlink"
+type = "impair"
+wrap = "host"
+delay = "40ms"
+jitter = "10ms"
+loss = 0.02
+rate_bps = 2_000_000
+connect = "lan"             # implicit l2adapter: host is L3, lan is L2

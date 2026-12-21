@@ -1,0 +1,26 @@
+# Reach a host service through the virtual network, unprivileged:
+#
+#   python3 -m http.server 8000 --bind 127.0.0.1 &
+#   pktkit run -v examples/topology/forward.toml &
+#   curl http://127.0.0.1:8080/
+#
+# curl -> tcp-forward (host :8080) -> vclient -> slirp -> host 127.0.0.1:8000
+
+[[device]]
+name = "inet"
+type = "slirp"
+address = "10.0.2.2/24"
+deny = ["169.254.0.0/16"]   # keep guests off link-local host addresses
+
+[[device]]
+name = "client"
+type = "vclient"
+address = "10.0.2.15/24"
+connect = "inet"
+
+[[service]]
+name = "web"
+type = "tcp-forward"
+listen = "127.0.0.1:8080"
+via = "client"
+target = "127.0.0.1:8000"

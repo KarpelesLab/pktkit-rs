@@ -123,7 +123,8 @@ fn build(
     let listen = f
         .socket_addr("listen")
         .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
-    let sock = UdpSocket::bind(listen)?;
+    let sock = UdpSocket::bind(listen)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("listen on UDP {listen}: {e}")))?;
     ctx.log(&format!("listening on UDP {}", sock.local_addr()?));
     adapter.spawn_serve(sock);
     for (key, addr) in dial {

@@ -98,9 +98,10 @@ fn build(
     use std::sync::Arc;
     if let Some(addr) = f.str("listen") {
         let listener = match addr.strip_prefix("unix:") {
-            Some(path) => Listener::bind_unix(path)?,
-            None => Listener::bind_tcp(addr)?,
-        };
+            Some(path) => Listener::bind_unix(path),
+            None => Listener::bind_tcp(addr),
+        }
+        .map_err(|e| std::io::Error::new(e.kind(), format!("listen on {addr}: {e}")))?;
         let mut cfg = ListenerConfig::default();
         if let Some(n) = f.int("max_peers") {
             cfg.max_peers = n as usize;
@@ -119,9 +120,10 @@ fn build(
     }
     let addr = f.str("dial").expect("checked");
     let conn = match addr.strip_prefix("unix:") {
-        Some(path) => dial_unix(path)?,
-        None => dial_tcp(addr)?,
-    };
+        Some(path) => dial_unix(path),
+        None => dial_tcp(addr),
+    }
+    .map_err(|e| std::io::Error::new(e.kind(), format!("dial {addr}: {e}")))?;
     ctx.log(&format!("dialed {addr}"));
     Ok(Built::new(conn.clone(), Node::L2(conn)))
 }

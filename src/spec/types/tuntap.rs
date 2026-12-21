@@ -67,9 +67,9 @@ fn build_tun(
     use crate::spec::build::{Built, Node};
     use crate::tuntap::{Tun, TuntapConfig};
     use std::sync::Arc;
-    let tun = Arc::new(Tun::open(TuntapConfig::new(
-        f.str("ifname").unwrap_or_default(),
-    ))?);
+    let tun = Arc::new(
+        Tun::open(TuntapConfig::new(f.str("ifname").unwrap_or_default())).map_err(privileges)?,
+    );
     if let Some(p) = f.prefix("address") {
         tun.set_addr(p)?;
     }
@@ -87,9 +87,22 @@ fn build_tap(
     use crate::spec::build::{Built, Node};
     use crate::tuntap::{Tap, TuntapConfig};
     use std::sync::Arc;
-    let tap = Arc::new(Tap::open(TuntapConfig::new(
-        f.str("ifname").unwrap_or_default(),
-    ))?);
+    let tap = Arc::new(
+        Tap::open(TuntapConfig::new(f.str("ifname").unwrap_or_default())).map_err(privileges)?,
+    );
     ctx.log(&format!("opened TAP interface {}", tap.name()));
     Ok(Built::new(tap.clone(), Node::L2(tap)))
+}
+
+/// Say what is missing when the OS refuses.
+#[cfg(not(target_family = "wasm"))]
+fn privileges(e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::PermissionDenied {
+        std::io::Error::new(
+            e.kind(),
+            format!("{e} (TUN/TAP needs root or CAP_NET_ADMIN)"),
+        )
+    } else {
+        e
+    }
 }

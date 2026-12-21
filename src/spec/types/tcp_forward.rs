@@ -53,7 +53,9 @@ fn build(
     let timeout = f
         .duration("connect_timeout")
         .unwrap_or(Duration::from_secs(10));
-    let listener = TcpListener::bind(f.socket_addr("listen").expect("required"))?;
+    let listen = f.socket_addr("listen").expect("required");
+    let listener = TcpListener::bind(listen)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("listen on {listen}: {e}")))?;
     let local = listener.local_addr()?;
     ctx.log(&format!("forwarding {local} to {target}"));
     let stop = Arc::new(AtomicBool::new(false));
