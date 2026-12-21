@@ -115,7 +115,14 @@ fn build(
             Err(_) => ctx.log(&format!("listening on {addr}")),
         }
         let mut built = Built::bare(listener.clone());
-        built.acceptor = Some(listener);
+        built.acceptor = Some(listener.clone());
+        // Closing the listener frees the port and ends the accept loop;
+        // the VMs it accepted belong to this topology too, and go with it
+        // rather than linger on a hub nobody owns any more.
+        built.on_close.push(Box::new(move || {
+            listener.close();
+            listener.close_peers();
+        }));
         return Ok(built);
     }
     let addr = f.str("dial").expect("checked");
@@ -126,4 +133,44 @@ fn build(
     .map_err(|e| std::io::Error::new(e.kind(), format!("dial {addr}: {e}")))?;
     ctx.log(&format!("dialed {addr}"));
     Ok(Built::new(conn.clone(), Node::L2(conn)))
+}
+
+#[cfg(all(test, not(target_family = "wasm"), feature = "qemu"))]
+mod tests {
+    use crate::L2Device;
+    use crate::spec::Spec;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Dropping a topology frees its listener's port at once, and hangs up
+    /// the VMs it accepted, rather than leaving both to the accept thread
+    /// until the process exits.
+    #[test]
+    fn dropping_the_topology_frees_the_port() {
+        let spec = Spec::parse(
+            "[[device]]\nname = 'lan'\ntype = 'l2hub'\n\n\
+             [[device]]\nname = 'vms'\ntype = 'qemu'\nlisten = '127.0.0.1:0'\nconnect = 'lan'\n",
+        )
+        .unwrap();
+        let topo = spec.build().unwrap();
+        let addr = topo
+            .get::<crate::qemu::Listener>("vms")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let vm = crate::qemu::dial_tcp(addr).unwrap();
+        vm.set_handler(std::sync::Arc::new(|_: &crate::Frame| Ok(())));
+        // Accepted and attached, so the drop has a peer to hang up.
+        std::thread::sleep(Duration::from_millis(100));
+
+        drop(topo);
+        drop(std::net::TcpListener::bind(addr).expect("port still held after drop"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            vm.wait_done();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the VM was left connected");
+    }
 }

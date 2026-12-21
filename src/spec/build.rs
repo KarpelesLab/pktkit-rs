@@ -12,6 +12,7 @@ use crate::{Cleanup, L2Acceptor, L2Connector, L2Device, L3Connector, L3Device, R
 use std::any::Any;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Something built that others can link to.
 #[derive(Clone)]
@@ -146,9 +147,9 @@ impl Ctx<'_> {
     }
 }
 
-/// A running topology. Dropping it detaches every link and closes every
-/// device. Threads blocked in an accept loop (a QEMU listener) stay until
-/// the process exits.
+/// A running topology. Dropping it detaches every link, closes every
+/// device and joins the accept loops (a QEMU listener's), freeing their
+/// ports.
 pub struct Topology {
     /// Device names, in declaration order, and what each built.
     names: Vec<String>,
@@ -289,15 +290,33 @@ impl Spec {
                         unreachable!("planned as an L2 hub")
                     };
                     let name = from.name.clone();
+                    let closing = Arc::new(AtomicBool::new(false));
+                    let quiet = closing.clone();
                     std::thread::Builder::new()
                         .name(format!("pktkit-{name}"))
                         .spawn(move || {
-                            // Only ends if the listener fails for good.
-                            if let Err(e) = crate::serve(&*acceptor, &*hub) {
-                                eprintln!("pktkit: {name}: accept loop ended: {e}");
+                            // Ends when the device's own `on_close` closes
+                            // the listener, or if it fails for good.
+                            match crate::serve(&*acceptor, &*hub) {
+                                Err(e) if !quiet.load(Ordering::Acquire) => {
+                                    eprintln!("pktkit: {name}: accept loop ended: {e}");
+                                }
+                                _ => {}
                             }
                         })
-                        .map(|_| ())
+                        .map(|t| {
+                            // Around the device's own close hooks: flagged
+                            // before, so the loop ending is not reported as a
+                            // failure, and joined after, once it has ended.
+                            let b = topo.devices[l.from].as_mut().expect("built");
+                            b.on_close.insert(
+                                0,
+                                Box::new(move || closing.store(true, Ordering::Release)),
+                            );
+                            b.on_close.push(Box::new(move || {
+                                let _ = t.join();
+                            }));
+                        })
                 }
                 _ => {
                     let src_node = src.node(l.from_port).expect("uplink port built").clone();

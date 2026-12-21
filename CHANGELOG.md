@@ -81,6 +81,16 @@ semantic versioning once it reaches 1.0.
   rekeying, DPD, DELETE and NAT keepalives. `ipsec::Session` is the
   sans-I/O core; `ipsec::Client` drives it over a host UDP socket.
 
+### Fixed
+
+- `qemu::Listener::close` stops accepting and frees the port (or Unix
+  socket) before it returns, ending any `accept` or `serve` loop on it;
+  `close_peers` hangs up the VMs it accepted, which `close` leaves
+  connected. The listener polls a nonblocking socket to make this possible.
+  A spec `Topology` closes its QEMU listeners and their VMs and joins the
+  accept threads when closed or dropped, instead of leaking them until the
+  process exits.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other

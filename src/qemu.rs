@@ -21,7 +21,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 const MAX_FRAME_SIZE: usize = 65535;
@@ -304,6 +304,11 @@ impl Conn {
         }
     }
 
+    /// Whether the connection is closed, by either end.
+    fn is_closed(&self) -> bool {
+        self.done.closed.load(Ordering::Acquire)
+    }
+
     /// Wait until the connection is closed (peer disconnects or
     /// [`close`](L2Device::close) is called). Cheap to call from many threads.
     pub fn wait_done(&self) {
@@ -494,26 +499,89 @@ enum Socket {
     Unix(UnixListener),
 }
 
+/// A socket accepted by a [`Socket`], not yet set up as a [`Conn`].
+enum Stream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl Socket {
+    fn kind(&self) -> &'static str {
+        match self {
+            Socket::Tcp(_) => "tcp",
+            #[cfg(unix)]
+            Socket::Unix(_) => "unix",
+        }
+    }
+    fn set_nonblocking(&self) -> Result<()> {
+        match self {
+            Socket::Tcp(l) => l.set_nonblocking(true),
+            #[cfg(unix)]
+            Socket::Unix(l) => l.set_nonblocking(true),
+        }
+    }
+    fn accept(&self) -> Result<Stream> {
+        match self {
+            Socket::Tcp(l) => l.accept().map(|(s, _)| Stream::Tcp(s)),
+            #[cfg(unix)]
+            Socket::Unix(l) => l.accept().map(|(s, _)| Stream::Unix(s)),
+        }
+    }
+}
+
+/// The listening socket, while the listener is open.
+struct Bound {
+    socket: Socket,
+    /// Whether the socket has been made nonblocking yet. Done on the first
+    /// accept rather than at construction, where `From` could not report a
+    /// failure.
+    nonblocking: bool,
+}
+
+/// How often a waiting [`Listener::accept`] polls its nonblocking socket.
+///
+/// Std has no portable way to interrupt a thread blocked in `accept(2)`:
+/// closing the descriptor under it is a race (the number can be reused) and
+/// on Linux does not even wake it, and `shutdown(2)` on a listening socket
+/// only works on some systems. So the socket is nonblocking and polled, with
+/// the wait between polls on a condvar that [`Listener::close`] signals. A
+/// close then takes effect at once, and with the socket behind a mutex
+/// rather than borrowed by a blocked call, `close` can drop it there and
+/// then, releasing the port before it returns. The cost is up to this much
+/// added latency for a VM connecting, which happens once per VM, and a few
+/// dozen wakeups a second while idle.
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
 /// Listens for QEMU peers over TCP or Unix sockets, within the limits of
 /// its [`ListenerConfig`].
+///
+/// [`close`](Self::close) (or dropping the last handle) stops accepting and
+/// releases the port, and ends a [`serve`](crate::serve) loop running on it.
+/// Peers already accepted are separate devices and stay connected: like a
+/// switch whose uplink port is shut, the VMs already plugged in keep
+/// talking. [`close_peers`](Self::close_peers) hangs them up too.
 pub struct Listener {
-    socket: Socket,
+    /// `None` once closed.
+    socket: Mutex<Option<Bound>>,
+    /// Wakes accepts waiting between polls when the listener closes.
+    wake: Condvar,
+    kind: &'static str,
     cfg: ListenerConfig,
     /// Peers connected now, bounded by `cfg.max_peers`.
     peers: Arc<AtomicUsize>,
+    /// The peers handed out, for [`close_peers`](Self::close_peers). Weak:
+    /// whoever accepted a peer decides how long it lives.
+    accepted: Mutex<Vec<Weak<Conn>>>,
 }
 
 impl core::fmt::Debug for Listener {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let kind = match self.socket {
-            Socket::Tcp(_) => "tcp",
-            #[cfg(unix)]
-            Socket::Unix(_) => "unix",
-        };
         f.debug_struct("qemu::Listener")
-            .field("kind", &kind)
+            .field("kind", &self.kind)
             .field("cfg", &self.cfg)
             .field("peers", &self.peers.load(Ordering::Relaxed))
+            .field("closed", &self.is_closed())
             .finish()
     }
 }
@@ -531,12 +599,23 @@ impl From<UnixListener> for Listener {
     }
 }
 
+fn listener_closed() -> std::io::Error {
+    // Not one of the kinds `serve` waits out, so its loop ends.
+    std::io::Error::new(std::io::ErrorKind::NotConnected, "qemu: listener closed")
+}
+
 impl Listener {
     fn new(socket: Socket) -> Listener {
         Listener {
-            socket,
+            kind: socket.kind(),
+            socket: Mutex::new(Some(Bound {
+                socket,
+                nonblocking: false,
+            })),
+            wake: Condvar::new(),
             cfg: ListenerConfig::default(),
             peers: Arc::new(AtomicUsize::new(0)),
+            accepted: Mutex::new(Vec::new()),
         }
     }
 
@@ -559,14 +638,16 @@ impl Listener {
 
     /// The address a TCP listener is bound to. A Unix-domain one reports
     /// `ErrorKind::InvalidInput`: its address is the path it was bound to.
+    /// A closed one reports `ErrorKind::NotConnected`.
     pub fn local_addr(&self) -> Result<std::net::SocketAddr> {
-        match &self.socket {
-            Socket::Tcp(l) => l.local_addr(),
+        match self.socket.lock().unwrap().as_ref().map(|b| &b.socket) {
+            Some(Socket::Tcp(l)) => l.local_addr(),
             #[cfg(unix)]
-            Socket::Unix(_) => Err(std::io::Error::new(
+            Some(Socket::Unix(_)) => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "qemu: a Unix-domain listener has no socket address",
             )),
+            None => Err(listener_closed()),
         }
     }
 
@@ -598,36 +679,109 @@ impl Listener {
         Err(no_unix_sockets())
     }
 
+    /// Stop accepting: the socket is closed before this returns, so the
+    /// port (or path) is free to bind again, and every [`accept`] waiting
+    /// on it, now or later, fails with `ErrorKind::NotConnected`.
+    /// Idempotent.
+    ///
+    /// Peers already accepted stay connected; see
+    /// [`close_peers`](Self::close_peers). A Unix-domain socket's path is
+    /// left in place, as with [`bind_unix`](Self::bind_unix).
+    ///
+    /// [`accept`]: Self::accept
+    pub fn close(&self) {
+        let bound = self.socket.lock().unwrap().take();
+        self.wake.notify_all();
+        drop(bound);
+    }
+
+    /// Whether [`close`](Self::close) has been called.
+    pub fn is_closed(&self) -> bool {
+        self.socket.lock().unwrap().is_none()
+    }
+
+    /// Hang up on every peer this listener accepted that is still
+    /// connected, as [`close`](L2Device::close) on each would. Peers
+    /// accepted afterwards are not affected, so to tear everything down,
+    /// [`close`](Self::close) first.
+    pub fn close_peers(&self) {
+        let peers = std::mem::take(&mut *self.accepted.lock().unwrap());
+        for c in peers.iter().filter_map(Weak::upgrade) {
+            let _ = c.close();
+        }
+    }
+
+    /// Wait for the next socket, polling the nonblocking listener (see
+    /// [`ACCEPT_POLL`]) until one arrives or the listener closes.
+    fn next_stream(&self) -> Result<Stream> {
+        let mut g = self.socket.lock().unwrap();
+        loop {
+            let Some(b) = g.as_mut() else {
+                return Err(listener_closed());
+            };
+            if !b.nonblocking {
+                b.socket.set_nonblocking()?;
+                b.nonblocking = true;
+            }
+            match b.socket.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    g = self.wake.wait_timeout(g, ACCEPT_POLL).unwrap().0;
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// Block until a peer arrives, then wrap it as a [`Conn`]. Peers past
     /// [`max_peers`](ListenerConfig::max_peers) are hung up on as they
     /// arrive, and the wait goes on.
     ///
-    /// An error is the listener's own. One peer's socket that cannot be set
-    /// up -- it was reset before it was accepted, or no thread could be had
-    /// for it -- costs that peer alone: it is hung up on and the wait goes
-    /// on. Returned, the error would end [`serve`](crate::serve), and with
-    /// it every connection after, on the say-so of whoever connected.
+    /// An error is the listener's own, `ErrorKind::NotConnected` once it is
+    /// [closed](Self::close). One peer's socket that cannot be set up -- it
+    /// was reset before it was accepted, or no thread could be had for it
+    /// -- costs that peer alone: it is hung up on and the wait goes on.
+    /// Returned, the error would end [`serve`](crate::serve), and with it
+    /// every connection after, on the say-so of whoever connected.
     pub fn accept(&self) -> Result<Arc<Conn>> {
         let idle = self.cfg.idle_timeout;
         loop {
             // Accepted before the check, and dropped if over: left in the
             // backlog, a refused peer would sit connected to nothing.
-            let conn = match &self.socket {
-                Socket::Tcp(l) => {
-                    let s = l.accept()?.0;
-                    self.reserve().map(|slot| tcp_conn(s, idle, Some(slot)))
-                }
+            let stream = self.next_stream()?;
+            let Some(slot) = self.reserve() else {
+                continue;
+            };
+            // Whether an accepted socket inherits the listener's O_NONBLOCK
+            // varies (Linux: no; the BSDs, Darwin and Windows: yes), and the
+            // peer's reader and writer need it blocking.
+            let conn = match stream {
+                Stream::Tcp(s) => s
+                    .set_nonblocking(false)
+                    .and_then(|()| tcp_conn(s, idle, Some(slot))),
                 #[cfg(unix)]
-                Socket::Unix(l) => {
-                    let s = l.accept()?.0;
-                    self.reserve().map(|slot| unix_conn(s, idle, Some(slot)))
-                }
+                Stream::Unix(s) => s
+                    .set_nonblocking(false)
+                    .and_then(|()| unix_conn(s, idle, Some(slot))),
             };
             // A failed setup has already dropped the socket, and its slot.
-            if let Some(Ok(conn)) = conn {
+            if let Ok(conn) = conn {
+                let mut accepted = self.accepted.lock().unwrap();
+                // Pruned here, so the list stays as long as the peers
+                // connected, not as long as all the peers ever accepted.
+                accepted.retain(|w| w.upgrade().is_some_and(|c| !c.is_closed()));
+                accepted.push(Arc::downgrade(&conn));
                 return Ok(conn);
             }
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        // Nothing can be accepting from a listener being dropped, so this
+        // only makes the release of the socket explicit. Peers stay, as
+        // with `close`.
+        self.close();
     }
 }
 
@@ -998,6 +1152,86 @@ mod tests {
             drop(live);
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+
+    /// `close` wakes an accept blocked on another thread, which fails rather
+    /// than waiting on, ends `serve`, and frees the port before returning.
+    #[test]
+    fn close_ends_a_blocked_accept_and_frees_the_port() {
+        let ln = Arc::new(Listener::bind_tcp("127.0.0.1:0").unwrap());
+        let addr = tcp_addr(&ln);
+        let (tx, rx) = mpsc::channel();
+        let l = ln.clone();
+        let accepting = std::thread::spawn(move || {
+            let _ = tx.send(l.accept().map(|_| ()));
+        });
+        let (stx, srx) = mpsc::channel();
+        let l = ln.clone();
+        let serving = std::thread::spawn(move || {
+            struct Refuse;
+            impl crate::L2Connector for Refuse {
+                fn connect_l2(&self, _: Arc<dyn L2Device>) -> Result<crate::Cleanup> {
+                    Err(std::io::ErrorKind::Other.into())
+                }
+            }
+            let _ = stx.send(crate::serve(&*l, &Refuse));
+        });
+        // Let both settle into their wait; a close before it proves less.
+        std::thread::sleep(ACCEPT_POLL * 3);
+        ln.close();
+        // Rebinding needs the socket closed, while `ln` is still alive.
+        drop(TcpListener::bind(addr).expect("port still held after close"));
+
+        let r = rx.recv_timeout(ECHO_TIMEOUT).expect("accept still blocked");
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        let r = srx.recv_timeout(ECHO_TIMEOUT).expect("serve still running");
+        assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::NotConnected);
+        accepting.join().unwrap();
+        serving.join().unwrap();
+        assert!(ln.is_closed());
+        assert!(ln.local_addr().is_err());
+        ln.close();
+    }
+
+    /// Closing the listener leaves accepted peers up; `close_peers` hangs
+    /// them up.
+    #[test]
+    fn close_keeps_peers_and_close_peers_hangs_them_up() {
+        let ln = Listener::bind_tcp("127.0.0.1:0").unwrap();
+        let client = dial_tcp(tcp_addr(&ln)).unwrap();
+        let server = ln.accept().unwrap();
+        server.set_handler(Arc::new(|_: &Frame| Ok(())));
+        ln.close();
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        client.set_handler(Arc::new(move |f: &Frame| {
+            let _ = tx.send(f.as_bytes().to_vec());
+            Ok(())
+        }));
+        let m = MacAddr([2, 0, 0, 0, 0, 1]);
+        let frame = build_frame(m, m, EtherType::IPV4, b"still here");
+        server.send(Frame::from_slice(&frame)).unwrap();
+        assert_eq!(rx.recv_timeout(ECHO_TIMEOUT).expect("peer cut"), frame);
+
+        ln.close_peers();
+        assert!(hangs_up(&client), "close_peers left the peer connected");
+        assert!(server.is_closed());
+    }
+
+    /// A peer accepted through the nonblocking listener is a blocking
+    /// socket again: on systems where it inherits O_NONBLOCK, its reader
+    /// would otherwise see `WouldBlock` and hang up at once.
+    #[test]
+    fn accepted_peers_survive_a_quiet_spell() {
+        let ln = Listener::bind_tcp("127.0.0.1:0").unwrap();
+        let addr = tcp_addr(&ln);
+        let (server, done) = echo_server(ln);
+        let client = dial_tcp(addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_echoes(&client, b"after a pause");
+        drop(client);
+        let _ = done.send(());
+        server.join().unwrap();
     }
 
     #[test]
