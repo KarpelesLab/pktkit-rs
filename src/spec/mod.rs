@@ -32,6 +32,11 @@
 //! all. Printing a [`Spec`] shows the resolved graph, as `pktkit check`
 //! does.
 //!
+//! Passwords and keys may be given inline, or as `{ file = "path" }` or
+//! `{ env = "VAR" }`, read only when the topology is built; nothing prints
+//! their values. [`Spec::warnings`] reports secrets that cannot be read yet
+//! and, on unix, secrets that other users can read.
+//!
 //! The format, every type and its keys are documented in `docs/spec.md`;
 //! how to add a type is at the top of `src/spec/types/mod.rs`.
 
@@ -44,6 +49,8 @@ mod build;
 mod model;
 #[cfg_attr(not(feature = "cli"), allow(dead_code))]
 mod schema;
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+mod secret;
 pub mod toml;
 #[cfg_attr(not(feature = "cli"), allow(dead_code))]
 mod types;
@@ -67,15 +74,15 @@ pub fn type_summaries() -> impl Iterator<Item = (&'static str, &'static str, &'s
 
 /// The keys of type `name` as `(key, required, help)`, keys of nested
 /// tables as `outer.inner`. `None` for a type this build lacks.
-pub fn type_keys(name: &str) -> Option<Vec<(String, bool, &'static str)>> {
-    fn walk(
-        prefix: &str,
-        fields: &'static [schema::Field],
-        out: &mut Vec<(String, bool, &'static str)>,
-    ) {
+pub fn type_keys(name: &str) -> Option<Vec<(String, bool, String)>> {
+    fn walk(prefix: &str, fields: &'static [schema::Field], out: &mut Vec<(String, bool, String)>) {
         for f in fields {
             let key = format!("{prefix}{}", f.name);
-            out.push((key.clone(), f.required, f.help));
+            let mut help = f.help.to_string();
+            if matches!(f.kind, schema::Kind::Secret | schema::Kind::SecretKey) {
+                help.push_str("; secret: inline, { file = \"...\" } or { env = \"...\" }");
+            }
+            out.push((key.clone(), f.required, help));
             if let schema::Kind::Table(inner) | schema::Kind::Tables(inner) = f.kind {
                 walk(&format!("{key}."), inner, out);
             }

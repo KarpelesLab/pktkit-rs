@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! pktkit run [-v] topology.toml     build it and run until killed
-//! pktkit check topology.toml        validate and print the resolved graph
+//! pktkit check [--strict] topology.toml
+//!                                   validate and print the resolved graph
 //! pktkit types [TYPE]               list the device/service types, or a type's keys
 //! ```
 //!
@@ -21,6 +22,8 @@ commands:
 
 options:
   -v, --verbose       log each step to stderr
+      --strict        `check`: fail on warnings (a secret's file missing or
+                      its variable unset, secrets other users can read)
   -h, --help          show this help
   -V, --version       show the version
 
@@ -33,13 +36,14 @@ enum Command {
     Help,
     Version,
     Run { path: String, verbose: bool },
-    Check { path: String },
+    Check { path: String, strict: bool },
     Types { name: Option<String> },
 }
 
 /// Parse the arguments (without the program name). `Err` is a usage error.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut verbose = false;
+    let mut strict = false;
     let mut rest: Vec<String> = Vec::new();
     let mut only_positional = false;
     for arg in args {
@@ -49,6 +53,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
         }
         match arg.as_str() {
             "-v" | "--verbose" => verbose = true,
+            "--strict" => strict = true,
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--" => only_positional = true,
@@ -61,12 +66,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String>
     let mut rest = rest.into_iter();
     let cmd = rest.next().ok_or("no command given")?;
     let args: Vec<String> = rest.collect();
+    if strict && cmd != "check" {
+        return Err("`--strict` is an option of `check`".into());
+    }
     match (cmd.as_str(), args.as_slice()) {
         ("run", [path]) => Ok(Command::Run {
             path: path.clone(),
             verbose,
         }),
-        ("check", [path]) => Ok(Command::Check { path: path.clone() }),
+        ("check", [path]) => Ok(Command::Check {
+            path: path.clone(),
+            strict,
+        }),
         ("types", []) => Ok(Command::Types { name: None }),
         ("types", [name]) => Ok(Command::Types {
             name: Some(name.clone()),
@@ -92,7 +103,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Run { path, verbose } => run(&path, verbose),
-        Command::Check { path } => check(&path),
+        Command::Check { path, strict } => check(&path, strict),
         Command::Types { name: None } => {
             types();
             Ok(())
@@ -113,9 +124,25 @@ fn usage_error(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn check(path: &str) -> std::io::Result<()> {
+fn check(path: &str, strict: bool) -> std::io::Result<()> {
     let spec = Spec::from_file(path)?;
     print!("{spec}");
+    // Warnings, not errors, by default: a spec is often checked on a
+    // machine other than the one that runs it, without its secrets.
+    let warnings = spec.warnings();
+    for w in &warnings {
+        eprintln!("pktkit: warning: {w}");
+    }
+    if strict && !warnings.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "{path}: {} warning{} (--strict)",
+                warnings.len(),
+                if warnings.len() == 1 { "" } else { "s" }
+            ),
+        ));
+    }
     println!("{path}: ok");
     Ok(())
 }
@@ -124,7 +151,7 @@ fn check(path: &str) -> std::io::Result<()> {
 fn run(path: &str, verbose: bool) -> std::io::Result<()> {
     let spec = Spec::from_file(path)?;
     let mut log = |line: &str| {
-        if verbose {
+        if verbose || line.starts_with("warning: ") {
             eprintln!("pktkit: {line}");
         }
     };
@@ -215,8 +242,21 @@ mod tests {
         assert_eq!(
             parse(&["check", "--", "-odd.toml"]),
             Ok(Command::Check {
-                path: "-odd.toml".into()
+                path: "-odd.toml".into(),
+                strict: false
             })
+        );
+        assert_eq!(
+            parse(&["check", "--strict", "a.toml"]),
+            Ok(Command::Check {
+                path: "a.toml".into(),
+                strict: true
+            })
+        );
+        assert!(
+            parse(&["--strict", "run", "a.toml"])
+                .unwrap_err()
+                .contains("of `check`")
         );
         assert_eq!(parse(&["types"]), Ok(Command::Types { name: None }));
         assert!(parse(&[]).unwrap_err().contains("no command"));
@@ -234,12 +274,12 @@ mod tests {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "toml") {
-                check(path.to_str().unwrap()).unwrap_or_else(|e| panic!("{e}"));
+                check(path.to_str().unwrap(), false).unwrap_or_else(|e| panic!("{e}"));
                 n += 1;
             }
         }
         assert!(n >= 4, "found {n} examples");
-        assert!(check("/nonexistent/spec.toml").is_err());
+        assert!(check("/nonexistent/spec.toml", false).is_err());
     }
 
     #[test]

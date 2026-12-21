@@ -527,5 +527,5 @@ fn debug_redacts_keys() {
     let dbg = format!("{spec:?} {:?}", spec.devices);
     assert!(!dbg.contains(&key), "{dbg}");
     assert!(!dbg.contains("66, 66"), "{dbg}");
-    assert!(dbg.contains("redacted"), "{dbg}");
+    assert!(dbg.contains("<inline secret>"), "{dbg}");
 }

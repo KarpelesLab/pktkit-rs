@@ -6,6 +6,7 @@
 //! errors: unknown keys with a "did you mean" hint, missing required keys,
 //! and values of the wrong kind, all pointed at their line and column.
 
+use super::secret::{Secret, decode_key};
 use super::toml::{Item, Pos, Table, Value, error_at};
 use crate::{IpPrefix, MacAddr, Result};
 use std::fmt;
@@ -65,8 +66,14 @@ pub(crate) enum Kind {
     Mac,
     /// `"250ms"`, `"1.5s"`, `"2m"`, `"1h"`.
     Duration,
-    /// A 32-byte key in standard base64, as `wg genkey` prints it.
+    /// A 32-byte key in standard base64, as `wg genkey` prints it. Not a
+    /// secret (a public key); a private one is a `SecretKey`.
     Key,
+    /// A password or pre-shared key: inline, `{ file = "..." }` or
+    /// `{ env = "..." }`, read at build time (see `secret`).
+    Secret,
+    /// A `Key` given as a `Secret`.
+    SecretKey,
     /// One of a fixed set of strings.
     Choice(&'static [&'static str]),
     List(&'static Kind),
@@ -186,6 +193,7 @@ pub(crate) enum Val {
     Mac(MacAddr),
     Duration(Duration),
     Key(Key32),
+    Secret(Secret),
     List(Vec<Val>),
     Table(Fields),
     Tables(Vec<Fields>),
@@ -296,6 +304,15 @@ impl Fields {
         }
     }
 
+    /// A `Secret` or `SecretKey`; read it with the builder's `Ctx::secret`
+    /// or `Ctx::secret_key`.
+    pub fn secret(&self, name: &str) -> Option<&Secret> {
+        match self.get(name)? {
+            Val::Secret(s) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn endpoint(&self, name: &str) -> Option<&Endpoint> {
         match self.get(name)? {
             Val::Ref(e) => Some(e),
@@ -363,6 +380,35 @@ impl Fields {
             };
             collect_refs(v, &field.kind, out);
         }
+    }
+}
+
+/// Every secret in `f` (nested tables included), named by its path in the
+/// spec: `password`, `users[1].password`.
+pub(crate) fn collect_secrets<'f>(
+    prefix: &str,
+    f: &'f Fields,
+    out: &mut Vec<(String, &'f Secret)>,
+) {
+    fn walk<'f>(path: String, v: &'f Val, out: &mut Vec<(String, &'f Secret)>) {
+        match v {
+            Val::Secret(s) => out.push((path, s)),
+            Val::Table(t) => collect_secrets(&format!("{path}."), t, out),
+            Val::Tables(ts) => {
+                for (i, t) in ts.iter().enumerate() {
+                    collect_secrets(&format!("{path}[{}].", i + 1), t, out);
+                }
+            }
+            Val::List(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    walk(format!("{path}[{}]", i + 1), v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, _, v) in &f.entries {
+        walk(format!("{prefix}{name}"), v, out);
     }
 }
 
@@ -523,21 +569,14 @@ fn check_value(item: &Item, kind: &Kind, key: &str) -> Result<Val> {
         }
         Kind::Key => {
             let s = s.ok_or_else(|| wrong(item, key, "a base64 key string"))?;
-            let bytes = base64_decode(s).map_err(|e| {
-                // Never echo the value: it is a secret, or a typo of one.
-                error_at(item.pos, format!("`{key}`: invalid base64 key: {e}"))
-            })?;
-            let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                error_at(
-                    item.pos,
-                    format!(
-                        "`{key}`: a key is 32 bytes (44 base64 characters), this is {} bytes",
-                        bytes.len()
-                    ),
-                )
-            })?;
-            Val::Key(Key32(arr))
+            Val::Key(decode_key(s).map_err(|e| error_at(item.pos, format!("`{key}`: {e}")))?)
         }
+        Kind::Secret => Val::Secret(Secret::parse(item, key, &|_| Ok(()))?),
+        Kind::SecretKey => Val::Secret(Secret::parse(item, key, &|s| {
+            decode_key(s)
+                .map(drop)
+                .map_err(|e| error_at(item.pos, format!("`{key}`: {e}")))
+        })?),
         Kind::Choice(options) => {
             let s = s.ok_or_else(|| wrong(item, key, "a string"))?;
             if !options.contains(&s) {

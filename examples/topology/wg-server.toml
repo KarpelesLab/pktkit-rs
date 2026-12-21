@@ -1,6 +1,12 @@
 # A WireGuard server whose peers reach the internet through the host's
-# sockets. Unprivileged (UDP 51820). The keys are placeholders: generate
-# your own with `wg genkey` / `wg pubkey`.
+# sockets. Unprivileged (UDP 51820). The private key comes from the
+# environment, so this file holds nothing secret:
+#
+#   WG_PRIVATE_KEY="$(wg genkey)" pktkit run -v examples/topology/wg-server.toml
+#
+# (or `private_key = { file = "server.key" }` for a key file beside this
+# one). The build log prints the public key to give the peers. The peers'
+# public keys below are placeholders: use your own, from `wg pubkey`.
 
 [[device]]
 name = "inet"
@@ -10,7 +16,7 @@ address = "10.8.0.1/24"
 [[device]]
 name = "vpn"
 type = "wg"
-private_key = "CbmagItOIK9f1N0iUxeJYN/ix6gQqO1S+5jsUELJVWY="
+private_key = { env = "WG_PRIVATE_KEY" }
 listen = "0.0.0.0:51820"
 address = "10.8.0.1/24"
 connect = "inet"            # each peer gets its own NAT namespace

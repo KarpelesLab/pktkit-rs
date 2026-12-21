@@ -8,7 +8,7 @@ use crate::spec::toml::error_at;
 
 const PEER: &[Field] = &[
     Field::req("public_key", Kind::Key, "the peer's public key (base64)"),
-    Field::opt("preshared_key", Kind::Key, "a preshared key (base64)"),
+    Field::opt("preshared_key", Kind::SecretKey, "a preshared key (base64)"),
     Field::opt(
         "allowed_ips",
         Kind::List(&Kind::Prefix),
@@ -31,7 +31,11 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
     section: Section::Device,
     summary: "WireGuard endpoint; each connected peer joins the `connect` L3 hub",
     fields: &[
-        Field::req("private_key", Kind::Key, "this side's private key (base64)"),
+        Field::req(
+            "private_key",
+            Kind::SecretKey,
+            "this side's private key (base64)",
+        ),
         Field::req(
             "address",
             Kind::Prefix,
@@ -87,7 +91,10 @@ fn build(
     let Node::L3Hub(connector) = ctx.node(f.endpoint("connect").expect("required"))? else {
         unreachable!("validated as an L3 hub")
     };
-    let private = NoisePrivateKey::from(f.key("private_key").expect("required").0);
+    let private = NoisePrivateKey::from(
+        ctx.secret_key(f.secret("private_key").expect("required"))?
+            .0,
+    );
     let mut cfg = AdapterConfig::new(private, connector, f.prefix("address").expect("required"));
     cfg.require_allowed_ips = f.bool("require_allowed_ips").unwrap_or(false);
     let adapter = Adapter::new(cfg)?;
@@ -99,8 +106,11 @@ fn build(
     let mut dial: Vec<(NoisePublicKey, SocketAddr)> = Vec::new();
     for p in f.tables("peer") {
         let key = NoisePublicKey::from(p.key("public_key").expect("required").0);
-        match p.key("preshared_key") {
-            Some(psk) => adapter.add_peer_with_psk(key, NoisePresharedKey::from(psk.0))?,
+        match p.secret("preshared_key") {
+            Some(psk) => {
+                let psk = NoisePresharedKey::from(ctx.secret_key(psk)?.0);
+                adapter.add_peer_with_psk(key, psk)?
+            }
             None => adapter.add_peer(key),
         }
         let allowed = p.prefixes("allowed_ips");

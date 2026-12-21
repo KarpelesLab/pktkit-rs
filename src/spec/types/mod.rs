@@ -21,6 +21,13 @@
 //! for a device this one wraps, and `Want::Type("vclient")` for a service
 //! that needs a particular type. Dependencies are built first; cycles are
 //! reported with the names involved.
+//!
+//! Passwords and keys are `Kind::Secret` (text) or `Kind::SecretKey` (a
+//! base64 WireGuard key), never `Kind::Str`: they then take
+//! `{ file = ... }` and `{ env = ... }` as well as an inline string, and
+//! are redacted everywhere. Read one in `build` with
+//! `ctx.secret(f.secret("password").expect("required"))?`, which reads a
+//! file or variable only then.
 
 use super::schema::{Class, Field, Fields};
 use crate::Result;

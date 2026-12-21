@@ -707,6 +707,12 @@ checked before anything is built, and errors point at `line:column` with a
 feature adds no dependency. From Rust, `Spec::parse(src)?.build()?`
 returns a `Topology` whose devices you can drive directly.
 
+Passwords and keys need not sit in the file: every secret key takes
+`{ file = "path" }` (relative to the spec) or `{ env = "VAR" }` instead of
+an inline string, read only when the topology is built. Nothing printed
+shows a secret's value, and on unix pktkit warns when a spec holding inline
+secrets, or a secret file, is readable by other users.
+
 The format and every type's keys are in [`docs/spec.md`](docs/spec.md);
 [`examples/topology/`](examples/topology) has runnable examples, including
 a QEMU VM LAN with DHCP and NAT, a WireGuard server, and a LAN whose

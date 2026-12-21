@@ -1,12 +1,16 @@
 //! The checked topology: devices, the links between them and the services
 //! on top, with every reference resolved and every layer matched.
 
-use super::schema::{Class, Endpoint, Fields, Want, check_table, did_you_mean, is_name};
+use super::schema::{
+    Class, Endpoint, Fields, Want, check_table, collect_secrets, did_you_mean, is_name,
+};
+use super::secret::Secret;
 use super::toml::{self, Pos, Table, Value, error_at};
 use super::types::{self, Export, KNOWN, Section, Shape, TypeInfo, Uplink};
 use crate::Result;
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// A parsed and validated spec file. Build it with
 /// `build` (not on wasm), or print it to see the resolved
@@ -17,6 +21,12 @@ pub struct Spec {
     pub(crate) links: Vec<Link>,
     /// Indices into `devices`, dependencies first.
     pub(crate) order: Vec<usize>,
+    /// The file it was read from, if any: checked for inline secrets that
+    /// others can read.
+    pub(crate) path: Option<PathBuf>,
+    /// What relative `{ file = ... }` secrets resolve against: the spec
+    /// file's directory, or the working directory.
+    pub(crate) dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for Spec {
@@ -157,6 +167,8 @@ impl Spec {
             services,
             links: Vec::new(),
             order: Vec::new(),
+            path: None,
+            dir: None,
         };
         spec.check_names()?;
         spec.check_refs()?;
@@ -173,8 +185,101 @@ impl Spec {
         let path = path.as_ref();
         let src = std::fs::read_to_string(path)
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Spec::parse(&src)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{}:{e}", path.display())))
+        let mut spec = Spec::parse(&src)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}:{e}", path.display())))?;
+        spec.path = Some(path.to_path_buf());
+        spec.dir = Some(match path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        });
+        Ok(spec)
+    }
+
+    /// Resolve relative `{ file = "..." }` secrets against `dir` rather
+    /// than the working directory. [`from_file`](Self::from_file) sets it
+    /// to the spec file's directory.
+    pub fn set_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.dir = Some(dir.into());
+    }
+
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// Every secret, named `device.key` (`socks.users[1].password`).
+    pub(crate) fn secrets(&self) -> Vec<(String, &Secret)> {
+        let mut out = Vec::new();
+        for d in self.devices.iter().chain(&self.services) {
+            collect_secrets(&format!("{}.", d.name), &d.fields, &mut out);
+        }
+        out
+    }
+
+    /// What `pktkit check` warns about, without reading any secret: a
+    /// `{ file = ... }` that does not exist and a `{ env = ... }` that is
+    /// not set (the build would fail), and, on unix, secrets that other
+    /// users can read (see [`permission_warnings`](Self::permission_warnings)).
+    /// Each is `[file:]line:col: message`.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (_, s) in self.secrets() {
+            if let Some(why) = s.unavailable(self.dir()) {
+                out.push(self.at(s.pos, &format!("`{}`: {why}", s.key)));
+            }
+        }
+        out.extend(self.permission_warnings());
+        out
+    }
+
+    /// On unix, secrets that other users can read: inline ones in a spec
+    /// file that is group- or world-readable, and `{ file = ... }` secrets
+    /// in such files. Empty elsewhere. The build reports these through its
+    /// log, as `warning: ...` lines.
+    pub fn permission_warnings(&self) -> Vec<String> {
+        #[allow(unused_mut)] // nothing to report off unix
+        let mut out = Vec::new();
+        #[cfg(unix)]
+        {
+            let secrets = self.secrets();
+            let inline: Vec<String> = secrets
+                .iter()
+                .filter(|(_, s)| matches!(s.source, super::secret::Source::Inline(_)))
+                .map(|(name, s)| format!("`{name}` at {}", s.pos))
+                .collect();
+            if let Some(path) = &self.path
+                && !inline.is_empty()
+                && let Some(mode) = super::secret::loose_mode(path)
+            {
+                out.push(format!(
+                    "{}: holds inline secrets ({}) and is readable by other users (mode {mode:03o}); \
+                     `chmod 600` it, or give them as {{ file = \"...\" }} or {{ env = \"...\" }}",
+                    path.display(),
+                    inline.join(", "),
+                ));
+            }
+            for (_, s) in &secrets {
+                if let Some((file, mode)) = s.loose_file(self.dir()) {
+                    out.push(self.at(
+                        s.pos,
+                        &format!(
+                            "`{}`: secret file {} is readable by other users (mode {mode:03o}); \
+                             `chmod 600` it",
+                            s.key,
+                            file.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// `msg` at `pos`, prefixed with the spec file when there is one.
+    fn at(&self, pos: Pos, msg: &str) -> String {
+        match &self.path {
+            Some(p) => format!("{}:{pos}: {msg}", p.display()),
+            None => format!("{pos}: {msg}"),
+        }
     }
 
     /// The device names, in the order they are built.
@@ -765,6 +870,16 @@ impl fmt::Display for Spec {
                 write!(f, "uses {}", uses.join(", "))?;
             }
             writeln!(f)?;
+        }
+        // Where each comes from, never its value: what `check` can confirm
+        // without reading them.
+        let secrets = self.secrets();
+        if !secrets.is_empty() {
+            writeln!(f, "secrets:")?;
+        }
+        let width = secrets.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        for (name, s) in secrets {
+            writeln!(f, "  {name:width$}  {s}")?;
         }
         Ok(())
     }

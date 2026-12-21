@@ -7,7 +7,7 @@ use crate::spec::toml::error_at;
 
 const USER: &[Field] = &[
     Field::req("username", Kind::Str, "user name"),
-    Field::req("password", Kind::Str, "password"),
+    Field::req("password", Kind::Secret, "password"),
 ];
 
 pub(crate) static TYPE: TypeInfo = TypeInfo {
@@ -110,12 +110,13 @@ fn build(
         .tables("users")
         .iter()
         .map(|u| {
-            (
+            let password = ctx.secret(u.secret("password").expect("required"))?;
+            Ok((
                 u.str("username").expect("required").to_string(),
-                u.str("password").expect("required").to_string(),
-            )
+                password.as_str().to_string(),
+            ))
         })
-        .collect();
+        .collect::<crate::Result<_>>()?;
     if !users.is_empty() {
         cfg = cfg.credentials(users).socks4(false);
     }

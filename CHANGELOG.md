@@ -80,6 +80,28 @@ semantic versioning once it reaches 1.0.
   `pktkit types`. The format is documented in `docs/spec.md`, with
   examples in `examples/topology/`.
 
+### Added — secrets in spec files
+
+- Every secret key of a spec (`l2tp` `password`, `psk` and `secret`;
+  `socks5` user passwords; `wg` `private_key` and `preshared_key`) takes
+  `{ file = "path" }` or `{ env = "VAR" }` as well as an inline string.
+  Both are read when the topology is built, so `pktkit check` works
+  without them; relative paths resolve against the spec file's directory
+  (`Spec::set_dir` for a spec parsed from a string), and one trailing
+  newline is dropped from a file. An unset variable or unreadable file is
+  an error at the key's `line:col`.
+- Errors, `Debug` output and `pktkit check` show where a secret comes from
+  (`<secret from $VAR>`, `<secret from file …>`, `<inline secret>`), never
+  its value; `check` lists every secret that way.
+- `Spec::warnings` reports secret files that do not exist and variables
+  that are not set, and, on unix, inline secrets in a spec file readable by
+  group or others, and secret files that are. `pktkit check` prints them,
+  and `pktkit check --strict` fails on them. The build logs the permission
+  warnings as `warning: ` lines, which `pktkit run` prints even without
+  `-v`.
+- `spec::type_keys` returns each key's help as a `String`, marking secret
+  keys.
+
 ### Added — L2TP/IPsec VPN client
 
 - `l2tp::Vpn` (`l2tp` with `ppp`; IPsec with `ipsec` too, or the new

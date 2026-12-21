@@ -79,11 +79,54 @@ Value kinds:
 | MAC | `"02:00:00:00:00:01"` |
 | duration | `"250ms"`, `"1.5s"`, `"2m"`, `"1h"`, `"100us"` |
 | key | 32 bytes in standard base64, as `wg genkey` prints them |
+| secret | a string, `{ file = "path" }` or `{ env = "VAR" }`: see [Secrets](#secrets) |
+| secret key | a key given as a secret |
 | reference | the name of another device, or `"device.port"` |
 
 Nested settings (WireGuard peers, NAT port forwards) are arrays of tables:
 `[[device.peer]]` after the `[[device]]` they belong to, or inline as
 `peer = [{ public_key = "...", allowed_ips = ["10.8.0.2/32"] }]`.
+
+### Secrets
+
+Passwords, pre-shared keys and private keys (every key marked *secret*
+below, and in `pktkit types`) take one of three forms:
+
+```toml
+password = "correct horse battery staple"   # inline
+password = { file = "vpn.password" }        # the contents of a file
+password = { env = "VPN_PASSWORD" }         # an environment variable
+```
+
+- `{ file = "..." }` is read when the topology is built. A relative path
+  is relative to the spec file's directory (from Rust: the working
+  directory, or `Spec::set_dir`). One trailing newline is dropped, so
+  `echo secret > vpn.password` works; anything else in the file is part
+  of the value. For a WireGuard key, the file `wg genkey` writes will do.
+- `{ env = "..." }` is read when the topology is built; an unset variable
+  is an error naming it and the key's `line:column`.
+- Either may be written as a table, `[device.password]` with `file = ...`
+  on the next line. Exactly one of `file` and `env`; an empty secret is
+  an error.
+
+Nothing pktkit prints shows a secret's value: errors, `Debug` output and
+`pktkit check` show where it comes from instead. `pktkit check` lists the
+secrets so you can confirm that:
+
+```text
+secrets:
+  vpn.psk                  <secret from file vpn.psk>
+  vpn.password             <secret from $VPN_PASSWORD>
+  socks.users[1].password  <inline secret>
+pktkit: warning: vpn.toml:6:7: `psk`: secret file ./vpn.psk: No such file or directory (os error 2)
+```
+
+`check` does not read secrets, so a spec checks on a machine without
+them; it warns about a secret file that does not exist and a variable
+that is not set, and `pktkit check --strict` makes every warning an
+error. On unix, both `check` and `run` warn (on stderr, `run` even
+without `-v`) when a spec file holding inline secrets, or a secret file,
+is readable by its group or by everyone: `chmod 600` it.
 
 ### Errors
 
@@ -98,7 +141,7 @@ topology.toml:31:11: `client` is a single L3 device and is already used (connect
 topology.toml:7:15: `private_key`: a key is 32 bytes (44 base64 characters), this is 5 bytes
 ```
 
-Errors never echo a key's value.
+Errors never echo a key's or a secret's value.
 
 ## Devices, hubs and links
 
@@ -278,12 +321,13 @@ features. Object: `pktkit::l2tp::Vpn`.
 | key | | |
 | --- | --- | --- |
 | `server` | required | the server's host name (resolved on every attempt) or IP |
-| `username`, `password` | required | PPP credentials |
-| `psk` | optional | IPsec pre-shared key: L2TP/IPsec (feature `ipsec`); without it, plain L2TP over UDP |
+| `username` | required | PPP user name |
+| `password` | required | secret: PPP password |
+| `psk` | optional | secret: IPsec pre-shared key: L2TP/IPsec (feature `ipsec`); without it, plain L2TP over UDP |
 | `ipsec` | optional | IPsec options table, below (needs `psk`) |
 | `port` | optional | plain L2TP only: the server's UDP port (default 1701) |
 | `hostname` | optional | Host Name sent to the LNS (default `"pktkit"`) |
-| `secret` | optional | L2TP tunnel secret, if the server uses one |
+| `secret` | optional | secret: L2TP tunnel secret, if the server uses one |
 | `auth` | optional | PPP authentication to accept: any of `"pap"`, `"chap"`, `"mschapv2"` (default all) |
 | `mru` | optional | PPP MRU to ask for, 576–1500 |
 | `connect_timeout` | optional | duration one attempt may take to bring the link up (default 30s) |
@@ -315,9 +359,9 @@ servers (strongSwan, libreswan, Windows RRAS, MikroTik):
 name = "vpn"
 type = "l2tp"
 server = "vpn.example.com"
-psk = "ipsec-pre-shared-key"
+psk = { file = "vpn.psk" }          # next to this file
 username = "alice"
-password = "secret"
+password = { env = "VPN_PASSWORD" }
 ipsec = { ike = ["aes256-sha256", "3des-sha1"], dh = ["modp2048"] }
 
 [[device]]
@@ -328,8 +372,9 @@ outside_from = "vpn"        # the address the VPN is assigned
 connect = "vpn"
 ```
 
-The spec file holds the credentials in clear; keep it readable by you
-alone.
+Credentials given inline sit in the spec file in clear: prefer
+`{ file = ... }` or `{ env = ... }` ([Secrets](#secrets)), or keep the file
+readable by you alone.
 
 ### `tun` and `tap` — OS interfaces (feature `tuntap`)
 
@@ -354,7 +399,7 @@ public key. Object: `pktkit::wg::Adapter`.
 
 | key | | |
 | --- | --- | --- |
-| `private_key` | required | key: this side's private key |
+| `private_key` | required | secret key: this side's private key |
 | `address` | required | prefix each peer device reports when it has no `allowed_ips` |
 | `connect` | required | reference to the L3 hub peers join |
 | `listen` | optional | UDP socket address (default `0.0.0.0:0`) |
@@ -364,7 +409,7 @@ public key. Object: `pktkit::wg::Adapter`.
 | peer key | | |
 | --- | --- | --- |
 | `public_key` | required | key: the peer's public key |
-| `preshared_key` | optional | key: a preshared key |
+| `preshared_key` | optional | secret key: a preshared key |
 | `allowed_ips` | optional | prefixes accepted from the peer and routed to it |
 | `endpoint` | optional | host:port to dial |
 | `keepalive` | optional | duration: persistent keepalive interval |
@@ -451,7 +496,7 @@ virtual UDP. Object: `pktkit::socks::Server`.
 | --- | --- | --- |
 | `listen` | required | host socket address to accept on |
 | `via` | required | reference to the `vclient` that dials and resolves |
-| `users` | optional | `[[service.users]]` entries with `username` and `password`: require an RFC 1929 login |
+| `users` | optional | `[[service.users]]` entries with `username` and `password` (a secret): require an RFC 1929 login |
 | `socks4` | optional | accept SOCKS4/4a (default true; off, and not allowed, with `users`) |
 | `udp` | optional | serve UDP ASSOCIATE (default true) |
 | `udp_addr` | optional | IP: host address the UDP relay binds and announces |
@@ -470,7 +515,8 @@ puts it all together.
 `pktkit run` builds the topology and then waits; stop it with Ctrl-C or
 SIGTERM. `-v` logs every step to stderr (devices built, links wired, the
 address each listener bound, WireGuard public keys). An error while
-building closes what was already built and exits non-zero.
+building closes what was already built and exits non-zero. Secrets given
+as `{ file = ... }` or `{ env = ... }` are read at this point.
 
 ## Adding a type
 

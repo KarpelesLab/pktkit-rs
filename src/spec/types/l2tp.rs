@@ -107,10 +107,10 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
             "the VPN server's host name or IP address",
         ),
         Field::req("username", Kind::Str, "PPP user name"),
-        Field::req("password", Kind::Str, "PPP password"),
+        Field::req("password", Kind::Secret, "PPP password"),
         Field::opt(
             "psk",
-            Kind::Str,
+            Kind::Secret,
             "IPsec pre-shared key; without one L2TP runs over plain UDP",
         ),
         Field::opt(
@@ -130,7 +130,7 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
         ),
         Field::opt(
             "secret",
-            Kind::Str,
+            Kind::Secret,
             "L2TP tunnel secret, if the server wants one",
         ),
         Field::opt(
@@ -174,7 +174,8 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
 };
 
 fn check(f: &Fields) -> crate::Result<()> {
-    for key in ["server", "username", "password", "psk"] {
+    // Secrets are refused empty by their kind.
+    for key in ["server", "username"] {
         if f.str(key) == Some("") {
             return Err(error_at(f.pos_of(key), format!("`{key}` is empty")));
         }
@@ -242,17 +243,18 @@ fn build(
     use crate::spec::build::{Built, Node};
 
     let server = f.str("server").expect("required");
+    let password = ctx.secret(f.secret("password").expect("required"))?;
     let mut cfg = VpnConfig::new(
         server,
         f.str("username").expect("required"),
-        f.str("password").expect("required"),
+        password.as_str(),
     );
     if let Some(p) = f.int("port") {
         cfg.l2tp_port = p as u16;
     }
     let mut l2tp = Config::new(f.str("hostname").unwrap_or("pktkit"));
-    if let Some(s) = f.str("secret") {
-        l2tp = l2tp.secret(s);
+    if let Some(s) = f.secret("secret") {
+        l2tp = l2tp.secret(ctx.secret(s)?.as_str());
     }
     cfg.l2tp = l2tp;
     if f.has("auth") {
@@ -276,8 +278,8 @@ fn build(
         cfg.backoff_max = d;
     }
     #[cfg(feature = "ipsec")]
-    if let Some(psk) = f.str("psk") {
-        cfg.ipsec = Some(ipsec_config(psk, f.table("ipsec")));
+    if let Some(psk) = f.secret("psk") {
+        cfg.ipsec = Some(ipsec_config(ctx.secret(psk)?.as_str(), f.table("ipsec")));
     }
     let over = if f.has("psk") { "L2TP/IPsec" } else { "L2TP" };
     let vpn = Vpn::new(cfg);

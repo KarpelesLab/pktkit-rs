@@ -6,7 +6,8 @@
 //! closes the devices.
 
 use super::model::{Plan, Spec};
-use super::schema::Endpoint;
+use super::schema::{Endpoint, Key32};
+use super::secret::{Secret, SecretString};
 use super::toml::error_at;
 use crate::{Cleanup, L2Acceptor, L2Connector, L2Device, L3Connector, L3Device, Result};
 use std::any::Any;
@@ -142,6 +143,18 @@ impl Ctx<'_> {
             .unwrap_or_default()
     }
 
+    /// A secret's value: inline, or read now from its file (relative to
+    /// the spec's directory) or environment variable.
+    pub fn secret(&self, s: &Secret) -> Result<SecretString> {
+        s.read(self.spec.dir())
+    }
+
+    /// A secret 32-byte base64 key (a `Kind::SecretKey`), read as
+    /// [`secret`](Self::secret) does.
+    pub fn secret_key(&self, s: &Secret) -> Result<Key32> {
+        s.read_key(self.spec.dir())
+    }
+
     pub fn log(&mut self, msg: &str) {
         (self.log)(&format!("{}: {msg}", self.name));
     }
@@ -251,8 +264,14 @@ impl Spec {
 
     /// [`build`](Self::build), reporting each step to `log`.
     ///
-    /// On error, whatever was already built is closed again.
+    /// Lines starting `warning: ` deserve showing even when the steps are
+    /// not: secrets that other users can read (see
+    /// [`permission_warnings`](Spec::permission_warnings)). On error,
+    /// whatever was already built is closed again.
     pub fn build_with_log(&self, log: &mut dyn FnMut(&str)) -> Result<Topology> {
+        for w in self.permission_warnings() {
+            log(&format!("warning: {w}"));
+        }
         let mut topo = Topology {
             names: self.devices.iter().map(|d| d.name.clone()).collect(),
             devices: (0..self.devices.len()).map(|_| None).collect(),

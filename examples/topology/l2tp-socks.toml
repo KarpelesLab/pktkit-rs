@@ -10,16 +10,24 @@
 #   qemu-system-x86_64 ... -netdev socket,id=n0,connect=127.0.0.1:10000 \
 #                          -device virtio-net-pci,netdev=n0
 #
-# The server, key and credentials below are placeholders: use your own.
+# The server and user name below are placeholders: use your own. The
+# secrets stay out of this file: the pre-shared key is read from `vpn.psk`
+# beside it, the password from the environment, when the topology starts:
+#
+#   echo 'ipsec-pre-shared-key' > examples/topology/vpn.psk
+#   chmod 600 examples/topology/vpn.psk
+#   VPN_PASSWORD='correct horse battery staple' pktkit run -v examples/topology/l2tp-socks.toml
+#
+# (`password = "..."` inline works too, in a file only you can read.)
 # Leave out `psk` (and the `ipsec` table) for plain L2TP without IPsec.
 
 [[device]]
 name = "vpn"
 type = "l2tp"
 server = "vpn.example.com"
-psk = "ipsec-pre-shared-key"
+psk = { file = "vpn.psk" }   # relative to this file's directory
 username = "alice"
-password = "correct horse battery staple"
+password = { env = "VPN_PASSWORD" }
 reconnect_max = "2m"         # back off up to this long between attempts
 
 [device.ipsec]               # optional; the defaults suit current servers
@@ -86,4 +94,4 @@ listen = "127.0.0.1:1080"
 via = "proxy-host"
 # [[service.users]]          # uncomment to require a login
 # username = "me"
-# password = "pass"
+# password = { env = "SOCKS_PASSWORD" }
