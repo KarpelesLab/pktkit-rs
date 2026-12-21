@@ -1,0 +1,18 @@
+# A virtual host behind a user-mode NAT. Runs unprivileged:
+#
+#   pktkit check examples/topology/vclient-slirp.toml
+#   pktkit run -v examples/topology/vclient-slirp.toml
+#
+# Add a [[service]] (see forward.toml) to reach something through it.
+
+[[device]]
+name = "inet"
+type = "slirp"            # NAT onto the host's own sockets
+address = "10.0.2.2/24"
+
+[[device]]
+name = "client"
+type = "vclient"          # a virtual host with its own TCP/IP stack
+address = "10.0.2.15/24"
+dns = ["10.0.2.3"]
+connect = "inet"          # joins the stack in a namespace of its own
