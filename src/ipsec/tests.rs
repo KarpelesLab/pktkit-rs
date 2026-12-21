@@ -1931,3 +1931,60 @@ fn losing_phase1_for_good_takes_the_session_down() {
         [Event::Down(DownReason::Failed(_))]
     ));
 }
+
+/// Interop against an external responder, run by hand:
+///
+/// ```text
+/// PKTKIT_IPSEC_SERVER=203.0.113.5:500 PKTKIT_IPSEC_PSK=secret \
+///     cargo test --features ipsec --lib ipsec::tests::interop -- --ignored
+/// ```
+///
+/// `PKTKIT_IPSEC_NATT_PORT` moves the NAT-T port off 4500 (for a test
+/// responder on loopback); `PKTKIT_IPSEC_ALGS=3des-sha1-2` offers only that
+/// cipher, hash and group. With `PKTKIT_IPSEC_ECHO=1` the server is expected
+/// to answer UDP to port 1701 with `echo:` and the payload; otherwise only
+/// the SAs coming up is checked.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "needs an external IKEv1 server"]
+fn interop() {
+    use std::sync::{Mutex, mpsc};
+    let server = std::env::var("PKTKIT_IPSEC_SERVER").expect("PKTKIT_IPSEC_SERVER");
+    let psk = std::env::var("PKTKIT_IPSEC_PSK").expect("PKTKIT_IPSEC_PSK");
+    let mut cfg = Config::new(server.parse().unwrap(), psk);
+    if let Ok(p) = std::env::var("PKTKIT_IPSEC_NATT_PORT") {
+        cfg.natt_port = p.parse().unwrap();
+    }
+    // Pin one algorithm set, e.g. PKTKIT_IPSEC_ALGS=3des-sha1-2.
+    if let Ok(algs) = std::env::var("PKTKIT_IPSEC_ALGS") {
+        let parts: Vec<&str> = algs.split('-').collect();
+        let cipher = match parts[0] {
+            "aes128" => Cipher::Aes128Cbc,
+            "aes256" => Cipher::Aes256Cbc,
+            "3des" => Cipher::TripleDesCbc,
+            c => panic!("cipher {c}"),
+        };
+        let (hash, integ) = match parts[1] {
+            "sha1" => (HashAlg::Sha1, Integrity::HmacSha1_96),
+            "sha256" => (HashAlg::Sha256, Integrity::HmacSha256_128),
+            h => panic!("hash {h}"),
+        };
+        let group = DhGroup::from_ike_id(parts[2].parse().unwrap()).expect("group");
+        cfg = cfg
+            .ike_proposals(vec![IkeProposal::new(cipher, hash)])
+            .esp_proposals(vec![EspProposal::new(cipher, integ)])
+            .dh_group(group)
+            .allow_modp1024(group == DhGroup::Modp1024);
+    }
+    let client = Client::connect(cfg).unwrap();
+    assert_eq!(client.state(), State::Established);
+    if std::env::var("PKTKIT_IPSEC_ECHO").is_ok_and(|v| v == "1") {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        client.set_udp_handler(move |s, d, p| tx.lock().unwrap().send((s, d, p.to_vec())).unwrap());
+        client.send_udp(1701, 1701, b"interop").unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(got, (1701, 1701, b"echo:interop".to_vec()));
+    }
+    client.close();
+}
