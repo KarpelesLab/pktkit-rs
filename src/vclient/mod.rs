@@ -7,7 +7,8 @@
 //! - [`Client::dial_tcp_nonblocking`] opens a [`TcpConn`].
 //! - [`Client::listen_tcp`] returns a [`Listener`] whose [`accept`](Listener::accept)
 //!   yields inbound [`TcpConn`]s.
-//! - [`Client::dial_udp`] opens a connected [`UdpConn`].
+//! - [`Client::dial_udp`] opens a connected [`UdpConn`], and
+//!   [`Client::bind_udp`] an unconnected [`UdpSocket`].
 #![cfg_attr(
     not(target_family = "wasm"),
     doc = "- [`Client::dial_tcp`] blocks until connected, with timers on a per-client tick thread.
@@ -40,7 +41,7 @@ pub use dns::{RecordType, Resolver, ResolverConfig};
 #[cfg(not(target_family = "wasm"))]
 pub use http::{DEFAULT_HTTP_TIMEOUT, DEFAULT_MAX_RESPONSE_BODY, Request, Response};
 pub use tcp::{Listener, TcpConn};
-pub use udp::UdpConn;
+pub use udp::{UdpConn, UdpSocket};
 
 /// What is left before `deadline`, as a socket timeout: `None` (wait for
 /// ever) when there is no deadline, which is what a timeout too long for an

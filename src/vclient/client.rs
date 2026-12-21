@@ -11,7 +11,7 @@
 //! the timers with [`Client::tick`].
 
 use super::tcp::{self, TcpConn, TcpStack};
-use super::udp::{UdpConn, UdpStack};
+use super::udp::{UdpConn, UdpSocket, UdpStack};
 use crate::defrag::Reassembler;
 use crate::time::Instant;
 use crate::vtcp::Tuning;
@@ -187,6 +187,15 @@ impl Client {
         self.udp.dial(local_ip, addr)
     }
 
+    /// Open an unconnected UDP socket on `port` at the client's addresses
+    /// in both families; 0 picks a free ephemeral port. It sends to any
+    /// remote from that one port, and receives what any remote sends there
+    /// (bar a datagram a [`UdpConn`] matches exactly). Fails with
+    /// `AddrInUse` when another UDP socket of the client holds the port.
+    pub fn bind_udp(&self, port: u16) -> Result<UdpSocket> {
+        self.udp.bind(port, self.addr.clone(), self.secondary)
+    }
+
     /// Open a TCP connection to `addr` without waiting for the handshake.
     ///
     /// The returned [`TcpConn`] is in non-blocking mode; check
@@ -339,7 +348,7 @@ impl L3Device for Client {
         {
             return Ok(());
         }
-        let _ = self.udp.handle_inbound(pkt);
+        let _ = self.udp.handle_inbound(pkt, ours);
         Ok(())
     }
     fn addr(&self) -> IpPrefix {
