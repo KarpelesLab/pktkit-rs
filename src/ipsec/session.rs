@@ -1026,7 +1026,11 @@ impl Session {
                     suite.hash, &k.skeyid, &ke_i, ke_r, &p1.cky_i, &p1.cky_r, &p1.sa_i_b,
                     &p1.id_i_b,
                 );
-                let remote = keys::natd_hash(suite.hash, &p1.cky_i, &p1.cky_r, self.cfg.server);
+                // Message 3 already goes to the NAT-T port, and the remote
+                // NAT-D hashes the destination of the packet carrying it
+                // (RFC 3947 §3.2). Hashing port 500 made strongSwan believe
+                // it was behind a NAT itself.
+                let remote = keys::natd_hash(suite.hash, &p1.cky_i, &p1.cky_r, self.natt_dst);
                 let fake = self.fake_natd(suite.hash);
                 let chain =
                     build_chain(&[(PL_HASH, &h), (natt.natd(), &remote), (natt.natd(), &fake)])?;

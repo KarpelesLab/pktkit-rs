@@ -227,6 +227,24 @@ fn quick_mode_keymat_known_answers() {
     );
 }
 
+/// The NAT-D hash strongSwan 5.9.13 expected for itself in Aggressive Mode
+/// message 3, from its debug log: it hashes the NAT-T port the message
+/// arrived on, not 500.
+#[test]
+fn natd_aggressive_mode_strongswan_capture() {
+    let cky_i = [0x00, 0x12, 0x67, 0x01, 0xa1, 0xe3, 0xad, 0xe6];
+    let cky_r = [0x4e, 0xa6, 0x95, 0x29, 0x16, 0x89, 0x19, 0x57];
+    assert_eq!(
+        keys::natd_hash(
+            HashAlg::Sha1,
+            &cky_i,
+            &cky_r,
+            "10.99.0.2:4500".parse().unwrap()
+        ),
+        hex("55f60da53e4540f1eb6241d9fa9598674c210f73")
+    );
+}
+
 #[test]
 fn natd_and_phase2_iv_known_answers() {
     let k = kat_inputs();
@@ -953,7 +971,9 @@ impl Responder {
             msg[HEADER_LEN..].to_vec()
         };
         let chain = parse_chain(hdr.next, &body).unwrap();
-        self.check_natd(&chain, SERVER);
+        // RFC 3947 §3.2: the first NAT-D hashes "the destination address of
+        // the UDP packet", and message 3 goes to the NAT-T port.
+        self.check_natd(&chain, SERVER_NATT);
         let h = find(&chain, PL_HASH).unwrap().body;
         let gxr = self.gxr();
         let id_i = payload::encode_addr_id(CLIENT_LOCAL, 0, 0);
@@ -1986,9 +2006,19 @@ fn interop() {
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
         client.set_udp_handler(move |s, d, p| tx.lock().unwrap().send((s, d, p.to_vec())).unwrap());
-        client.send_udp(1701, 1701, b"interop").unwrap();
-        let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(got, (1701, 1701, b"echo:interop".to_vec()));
+        // The responder installs its inbound SA only after our last Quick
+        // Mode message, so a datagram sent at once can beat it and be
+        // dropped (strongSwan takes most of a second). Retry, as L2TP's own
+        // retransmission does.
+        let mut got = None;
+        for _ in 0..5 {
+            client.send_udp(1701, 1701, b"interop").unwrap();
+            if let Ok(r) = rx.recv_timeout(Duration::from_secs(1)) {
+                got = Some(r);
+                break;
+            }
+        }
+        assert_eq!(got, Some((1701, 1701, b"echo:interop".to_vec())));
     }
     client.close();
 }
