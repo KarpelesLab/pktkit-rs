@@ -14,8 +14,9 @@ pktkit types vclient           # the keys of one type
 ```
 
 The same thing is available as a library with the `spec` feature (plus the
-features of the types you use): `pktkit::spec::Spec::parse(src)?.build()?`
-returns a `Topology` that owns everything it built, and
+features of the types you use): `pktkit::spec::Spec::from_file(path)?.build()?`
+(or `Spec::parse(src)?` for a spec held in a string) returns a `Topology`
+that owns everything it built, and
 `topology.get::<pktkit::vclient::Client>("client")` hands you a device to
 drive from your own code.
 
@@ -99,8 +100,9 @@ password = { env = "VPN_PASSWORD" }         # an environment variable
 ```
 
 - `{ file = "..." }` is read when the topology is built. A relative path
-  is relative to the spec file's directory (from Rust: the working
-  directory, or `Spec::set_dir`). One trailing newline is dropped, so
+  is relative to the spec file's directory (from Rust: `Spec::from_file`
+  does the same; a spec from `Spec::parse` uses the working directory
+  unless `Spec::set_dir` names another). One trailing newline is dropped, so
   `echo secret > vpn.password` works; anything else in the file is part
   of the value. For a WireGuard key, the file `wg genkey` writes will do.
 - `{ env = "..." }` is read when the topology is built; an unset variable
