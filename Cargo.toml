@@ -141,6 +141,16 @@ cli = [
     "wg",
 ]
 
+# IPsec client for L2TP/IPsec: IKEv1 with pre-shared keys and ESP in UDP
+# (NAT-Traversal), all from userspace sockets.
+ipsec = [
+    "dep:purecrypto",
+    "purecrypto/hash",
+    "purecrypto/cipher",
+    "purecrypto/dh",
+    "purecrypto/rng",
+]
+
 # Exposes crate-internal parser entry points to the fuzz targets and the
 # randomized robustness test. Not part of `full`; never enable it as a
 # dependent -- it is not covered by semver.
@@ -169,6 +179,7 @@ full = [
     "ppp",
     "spec",
     "cli",
+    "ipsec",
 ]
 
 [dependencies]

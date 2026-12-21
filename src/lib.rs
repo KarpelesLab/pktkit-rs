@@ -239,3 +239,7 @@ pub mod ppp;
 #[cfg(feature = "spec")]
 #[cfg_attr(docsrs, doc(cfg(feature = "spec")))]
 pub mod spec;
+
+#[cfg(feature = "ipsec")]
+#[cfg_attr(docsrs, doc(cfg(feature = "ipsec")))]
+pub mod ipsec;

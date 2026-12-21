@@ -53,6 +53,17 @@ semantic versioning once it reaches 1.0.
   `pktkit types`. The format is documented in `docs/spec.md`, with
   examples in `examples/topology/`.
 
+### Added — IPsec
+
+- `ipsec` feature: an IKEv1 (Main Mode, optional Aggressive Mode) client with
+  pre-shared-key authentication and ESP transport mode, always UDP
+  encapsulated (RFC 3947/3948 NAT-Traversal) so it runs from unprivileged
+  userspace sockets. Protects UDP to the server's L2TP port for
+  L2TP/IPsec. AES-128/256-CBC and 3DES with HMAC-SHA1 or HMAC-SHA2-256,
+  MODP groups 14–16 (MODP-1024 on explicit opt-in), optional PFS, phase 2
+  rekeying, DPD, DELETE and NAT keepalives. `ipsec::Session` is the
+  sans-I/O core; `ipsec::Client` drives it over a host UDP socket.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other
