@@ -7,7 +7,8 @@ name: L2TP/IPsec interop
 
 on:
   push:
-    branches: [master, wip/l2tp-interop]
+    branches: [master]
+  pull_request:
   workflow_dispatch:
 
 permissions:
