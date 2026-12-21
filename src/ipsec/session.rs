@@ -479,6 +479,17 @@ impl Session {
                 "ipsec: no ESP SA",
             ));
         }
+        // The server's policy drops anything outside the selectors we
+        // negotiated; fail here, where the caller can see why.
+        let (lp, rp) = (self.cfg.local_protected_port, self.cfg.protected_port);
+        if (lp != 0 && src_port != lp) || (rp != 0 && dst_port != rp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "ipsec: UDP {src_port} -> {dst_port} is outside the SA's selectors ({lp} -> {rp})"
+                ),
+            ));
+        }
         let Some(esp) = self.esp.as_mut() else {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -701,10 +712,7 @@ impl Session {
                 .take()
                 .and_then(|p| p.last_error.clone())
                 .unwrap_or_else(|| "phase 1 timed out".into());
-            if self.esp.is_none() {
-                return self.shutdown(DownReason::Failed(why));
-            }
-            self.ike_rekey_at = Some(now + REKEY_RETRY);
+            return self.phase1_failed(why, now);
         }
         if !qi_alive {
             self.qm_init = None;
@@ -712,6 +720,17 @@ impl Session {
                 return self.shutdown(DownReason::Failed("Quick Mode timed out".into()));
             }
             self.retry_rekey_later(now);
+        }
+    }
+
+    /// A phase 1 gave up. Fatal before the first ESP SA, and once the
+    /// ISAKMP SA is gone too (nothing would authenticate the server any
+    /// more); otherwise the current ISAKMP SA carries on and we retry.
+    fn phase1_failed(&mut self, why: String, now: Instant) {
+        if self.esp.is_none() || self.ike.is_none() {
+            self.shutdown(DownReason::Failed(why));
+        } else {
+            self.ike_rekey_at = Some(now + REKEY_RETRY);
         }
     }
 
@@ -833,13 +852,7 @@ impl Session {
                 Ok(true) => self.phase1_done(p1, now),
                 Ok(false) => self.p1 = Some(p1),
                 Err(Fail::Ignore) => self.p1 = Some(p1),
-                Err(Fail::Fatal(why)) => {
-                    if self.esp.is_none() {
-                        self.shutdown(DownReason::Failed(why));
-                    } else {
-                        self.ike_rekey_at = Some(now + REKEY_RETRY);
-                    }
-                }
+                Err(Fail::Fatal(why)) => self.phase1_failed(why, now),
             }
             return;
         }
@@ -1742,6 +1755,16 @@ impl Session {
                                 self.dpd = None;
                             }
                         }
+                        // A server refusing our first Quick Mode says why in
+                        // a separate Informational; waiting out the
+                        // retransmissions would only hide the reason. During
+                        // a rekey the old SA still works, so we just retry.
+                        k if k <= N_ERROR_MAX && self.esp.is_none() && self.qm_init.is_some() => {
+                            return self.shutdown(DownReason::Failed(format!(
+                                "server refused Quick Mode: {} ({k})",
+                                notify_name(k)
+                            )));
+                        }
                         _ => {}
                     }
                 }
@@ -1750,10 +1773,18 @@ impl Session {
                         continue;
                     };
                     if d.protocol == PROTO_ISAKMP && d.spis.iter().any(|s| s[..] == cookies[..]) {
-                        // The ESP SA outlives it; a rekey will run a new
-                        // phase 1 first.
+                        // The ESP SA outlives it, but without an ISAKMP SA we
+                        // could neither authenticate a later DELETE nor run
+                        // DPD or a rekey: negotiate a new one straight away.
+                        // A server tearing everything down refuses it, and
+                        // that failure takes the session down.
                         self.ike = None;
                         self.dpd = None;
+                        if self.p1.is_none() && self.start_phase1(now).is_err() {
+                            return self.shutdown(DownReason::Failed(
+                                "ISAKMP SA deleted and a new one could not be started".into(),
+                            ));
+                        }
                     } else if d.protocol == PROTO_ESP {
                         for s in d.spis.iter().filter(|s| s.len() == 4) {
                             let spi = u32::from_be_bytes(s[..].try_into().unwrap());

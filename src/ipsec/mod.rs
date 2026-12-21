@@ -231,10 +231,12 @@ pub struct Config {
     /// identities and an offline-crackable PSK hash; only use it when the
     /// server requires it (typically to pick a PSK by identity).
     pub aggressive: bool,
-    /// The server's UDP port the ESP SA protects: L2TP's 1701.
+    /// The server's UDP port the ESP SA protects: L2TP's 1701. Sending to
+    /// another port is refused.
     pub protected_port: u16,
     /// Our UDP port in the traffic selector: 1701, which nearly every
-    /// L2TP/IPsec client uses. 0 proposes any port.
+    /// L2TP/IPsec client uses, so the L2TP layer must send from it. 0
+    /// proposes any port.
     pub local_protected_port: u16,
     /// Local address to bind. `None` binds an ephemeral port on the
     /// unspecified address of the server's family.

@@ -615,6 +615,8 @@ struct Responder {
     dpd_vid: bool,
     silent: bool,
     pfs_group: Option<DhGroup>,
+    /// Answer Quick Mode with this error notify instead.
+    refuse_qm: Option<u16>,
     rng: Box<dyn FnMut(&mut [u8]) + Send>,
     cky_i: [u8; 8],
     cky_r: [u8; 8],
@@ -653,6 +655,7 @@ impl Responder {
             dpd_vid: true,
             silent: false,
             pfs_group: None,
+            refuse_qm: None,
             rng: counter_rng(200),
             cky_i: [0; 8],
             cky_r: [0; 8],
@@ -1020,6 +1023,10 @@ impl Responder {
                 // Message 1 from the client.
                 let want = self.prf(&self.skeyid_a, &[&midb, rest]);
                 assert_eq!(chain[0].body, &want[..], "HASH(1)");
+                if let Some(code) = self.refuse_qm {
+                    let n = payload::encode_notify(PROTO_ESP, code, &[], &[]);
+                    return vec![self.info_msg(&[(PL_NOTIFY, &n)])];
+                }
                 let props = payload::parse_sa(find(&chain, PL_SA).unwrap().body).unwrap();
                 let p = &props[0];
                 assert_eq!((p.protocol, p.spi.len()), (PROTO_ESP, 4));
@@ -1365,6 +1372,12 @@ fn main_mode_and_quick_mode_end_to_end() {
             payload: b"SCCRP".to_vec()
         }]
     );
+    // Only the negotiated selectors may be used.
+    assert_eq!(
+        c.send_udp(1702, 1701, b"x", now).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert!(c.send_udp(1701, 53, b"x", now).is_err());
     // A replay is dropped silently.
     deliver(&mut c, pkt, now);
     assert!(events(&mut c).is_empty());
@@ -1859,12 +1872,62 @@ fn rekey_after_the_server_deleted_phase1_runs_a_new_one() {
     let m = r.info_msg(&[(PL_DELETE, &d)]);
     deliver(&mut c, natt_frame(m), now);
     assert_eq!(c.state(), State::Established, "ESP outlives the ISAKMP SA");
+    // A replacement ISAKMP SA is negotiated at once, on the NAT-T port.
+    let t = c.poll_transmit().unwrap();
+    assert_eq!(t.dst, SERVER_NATT);
+    for (_, reply) in r.handle(true, &t.data) {
+        deliver(&mut c, reply, now);
+    }
+    pump(&mut c, &mut r, now);
+    assert_eq!(r.seen.main_modes, 2);
+    assert_eq!(r.esp_in.len(), 1);
+    // The ESP rekey then runs under it.
     let t = now + Duration::from_secs(95);
     c.handle_timeout(t);
     pump(&mut c, &mut r, t);
-    assert_eq!(r.seen.main_modes, 2);
     assert_eq!(r.esp_in.len(), 2);
     c.send_udp(1701, 1701, b"still here", t).unwrap();
     pump(&mut c, &mut r, t);
     assert_eq!(r.seen.udp.last().unwrap().2, b"still here");
+}
+
+#[test]
+fn quick_mode_refusal_reports_the_notify() {
+    let now = Instant::now();
+    let mut r = Responder::new(b"shared secret");
+    r.refuse_qm = Some(18);
+    let mut c = Session::with_rng(config(), CLIENT_LOCAL, now, counter_rng(1)).unwrap();
+    pump(&mut c, &mut r, now);
+    assert_eq!(c.state(), State::Closed);
+    match &events(&mut c)[..] {
+        [Event::Down(DownReason::Failed(why))] => {
+            assert!(why.contains("INVALID-ID-INFORMATION"), "{why}")
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn losing_phase1_for_good_takes_the_session_down() {
+    let now = Instant::now();
+    let mut r = Responder::new(b"shared secret");
+    let mut c = connect(config().dpd_interval(None), &mut r, now);
+    let mut cookies = r.cky_i.to_vec();
+    cookies.extend(r.cky_r);
+    let d = payload::encode_delete(PROTO_ISAKMP, &[&cookies]);
+    let m = r.info_msg(&[(PL_DELETE, &d)]);
+    r.silent = true;
+    deliver(&mut c, natt_frame(m), now);
+    let mut t = now;
+    while c.state() == State::Established {
+        t = c.next_timeout().unwrap();
+        c.handle_timeout(t);
+        pump(&mut c, &mut r, t);
+    }
+    // Five retransmissions with doubling back-off: 2 + 4 + 8 + 16 + 32 + 64.
+    assert_eq!(t - now, Duration::from_secs(126));
+    assert!(matches!(
+        &events(&mut c)[..],
+        [Event::Down(DownReason::Failed(_))]
+    ));
 }
