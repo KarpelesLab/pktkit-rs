@@ -140,6 +140,9 @@ impl Natt {
 }
 
 /// A retransmitted request.
+/// How soon the first Quick Mode message after Aggressive Mode is repeated.
+const AM_QUICK_RETRY: Duration = Duration::from_millis(250);
+
 struct Retx {
     dst: SocketAddr,
     data: Vec<u8>,
@@ -1345,7 +1348,17 @@ impl Session {
         let msg = encrypted_message(
             ike.cky_i, ike.cky_r, EXCH_QUICK, mid, chain, &ike.enc, &mut iv,
         )?;
-        let retx = self.push_ike(msg, now);
+        let after_aggressive = ike.am3.is_some();
+        let mut retx = self.push_ike(msg, now);
+        // Nothing answers Aggressive Mode message 3, so the first Quick Mode
+        // message follows it at once, and strongSwan's worker threads can
+        // take it first ("ignoring QUICK_MODE request while phase 1 is
+        // incomplete"). Repeat it soon rather than a whole interval later;
+        // the back-off resumes from there.
+        if self.esp.is_none() && after_aggressive {
+            retx.next = now + AM_QUICK_RETRY.min(retx.interval);
+            retx.interval /= 2;
+        }
         if let Some(e) = self.esp.as_mut() {
             e.rekey_started = true;
         }

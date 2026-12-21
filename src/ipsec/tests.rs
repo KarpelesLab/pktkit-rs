@@ -1486,6 +1486,35 @@ fn aggressive_mode_end_to_end() {
     assert_eq!(r.seen.udp.len(), 1);
 }
 
+/// strongSwan can process our first Quick Mode message before the
+/// Aggressive Mode message 3 sent just ahead of it, and drops it. The
+/// client repeats it within a quarter second instead of the full interval.
+#[test]
+fn aggressive_mode_repeats_an_early_quick_mode_soon() {
+    let now = Instant::now();
+    let mut r = Responder::new(b"shared secret");
+    let mut c =
+        Session::with_rng(config().aggressive(true), CLIENT_LOCAL, now, counter_rng(1)).unwrap();
+    let am1 = c.poll_transmit().unwrap();
+    for (n, reply) in r.handle(am1.dst == SERVER_NATT, &am1.data) {
+        c.handle_datagram(if n { SERVER_NATT } else { SERVER }, &reply, now);
+    }
+    let am3 = c.poll_transmit().unwrap();
+    assert!(r.handle(true, &am3.data).is_empty());
+    let dropped_qm1 = c.poll_transmit().unwrap();
+    assert!(c.poll_transmit().is_none());
+    let later = now + Duration::from_millis(250);
+    assert!(c.next_timeout().unwrap() <= later);
+    c.handle_timeout(later);
+    let again = c.poll_transmit().unwrap();
+    assert_eq!(again.data, dropped_qm1.data);
+    for (n, reply) in r.handle(true, &again.data) {
+        c.handle_datagram(if n { SERVER_NATT } else { SERVER }, &reply, later);
+    }
+    pump(&mut c, &mut r, later);
+    assert_eq!(c.state(), State::Established);
+}
+
 #[test]
 fn wrong_psk_fails_with_a_reason() {
     let now = Instant::now();
