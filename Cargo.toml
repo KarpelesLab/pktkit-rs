@@ -105,6 +105,11 @@ ovpn = [
 # dialer, so local applications can reach a virtual network.
 socks = []
 
+# L2TPv2 (RFC 2661) LAC client: reliable control channel, one incoming-call
+# session carrying PPP frames over UDP or any datagram transport. MD5 is only
+# for tunnel authentication and hidden AVPs.
+l2tp = ["dep:purecrypto", "purecrypto/hash"]
+
 # Exposes crate-internal parser entry points to the fuzz targets and the
 # randomized robustness test. Not part of `full`; never enable it as a
 # dependent -- it is not covered by semver.
@@ -129,6 +134,7 @@ full = [
     "wg",
     "ovpn",
     "socks",
+    "l2tp",
 ]
 
 [dependencies]

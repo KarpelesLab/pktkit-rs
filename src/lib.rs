@@ -227,3 +227,7 @@ pub mod ovpn;
 #[cfg(feature = "socks")]
 #[cfg_attr(docsrs, doc(cfg(feature = "socks")))]
 pub mod socks;
+
+#[cfg(feature = "l2tp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "l2tp")))]
+pub mod l2tp;
