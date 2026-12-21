@@ -26,6 +26,13 @@ semantic versioning once it reaches 1.0.
   endpoints the client has sent to. This replaces the per-destination
   `Dialer::dial_udp` and the `socks::Datagram` trait of the earlier
   development snapshot.
+- `Dialer::bind_udp_dual` (default `None`) offers one UDP socket for both
+  address families; a UDP association uses it when present, so IPv4 and
+  IPv6 destinations see the same source port. `vclient::Client` always
+  offers one. `HostDialer` binds `[::]:0` and keeps it if a probe to an
+  IPv4-mapped loopback address comes back (Linux and macOS by default; not
+  Windows or the BSDs, which keep one socket per family). Replies from IPv4
+  senders always carry ATYP 1, never an IPv4-mapped IPv6 address.
 
 ### Added — vclient
 
