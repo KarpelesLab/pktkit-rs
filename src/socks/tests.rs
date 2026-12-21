@@ -709,7 +709,11 @@ fn udp_associate_honours_the_announced_port() {
 
 /// A UDP echo that appends the sender's address, as `|addr`.
 fn udp_who_server() -> SocketAddr {
-    let s = UdpSocket::bind(loopback()).unwrap();
+    udp_who_server_at(loopback())
+}
+
+fn udp_who_server_at(at: SocketAddr) -> SocketAddr {
+    let s = UdpSocket::bind(at).unwrap();
     let addr = s.local_addr().unwrap();
     thread::spawn(move || {
         let mut buf = [0u8; 2048];
@@ -738,6 +742,8 @@ fn relayed_source(
         .send_to(&udp_request(target, payload), relay)
         .unwrap();
     let reply = udp_recv(client).expect("no answer through the relay");
+    // ATYP: an IPv4 sender must not come back as an IPv4-mapped address.
+    assert_eq!(reply[3], if target.is_ipv4() { 1 } else { 4 });
     let (hdr, off) = UdpHeader::parse(&reply).unwrap();
     assert_eq!(hdr.target, TargetAddr::Ip(target));
     let body = std::str::from_utf8(&reply[off..]).unwrap();
@@ -777,6 +783,65 @@ fn udp_associate_relays_from_one_socket() {
     let (hdr, off) = UdpHeader::parse(&reply).unwrap();
     assert_eq!(hdr.target, TargetAddr::Ip(target));
     assert_eq!(&reply[off..], b"welcome");
+}
+
+/// Whether the host dialer should find a dual-stack socket here, or `None`
+/// where IPv6 loopback is unavailable.
+fn host_dual_stack_expected() -> Option<bool> {
+    UdpSocket::bind("[::1]:0").ok()?;
+    if cfg!(target_os = "linux") {
+        // The default, unless the administrator turned it off.
+        let v6only = std::fs::read_to_string("/proc/sys/net/ipv6/bindv6only").ok()?;
+        Some(v6only.trim() == "0")
+    } else if cfg!(target_os = "macos") {
+        Some(true)
+    } else {
+        // Windows and the BSDs make IPv6 sockets IPv6-only by default.
+        Some(false)
+    }
+}
+
+/// With the host dialer, an association sending to IPv4 and IPv6 loopback
+/// shows one source port where the OS has dual-stack sockets, and replies
+/// carry each sender's own family either way.
+#[test]
+fn udp_associate_host_dialer_across_families() {
+    let Some(dual) = host_dual_stack_expected() else {
+        eprintln!("no IPv6 loopback; skipped");
+        return;
+    };
+    let sock = HostDialer.bind_udp_dual();
+    assert_eq!(sock.is_some(), dual);
+    if let Some(sock) = sock {
+        // It speaks plain IPv4, both ways.
+        let peer = udp_client();
+        sock.send_to(b"v4", peer.local_addr().unwrap()).unwrap();
+        let mut buf = [0u8; 8];
+        let (n, from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"v4");
+        peer.send_to(b"back", from).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (n, back) = sock.recv_from(&mut buf).unwrap();
+        assert_eq!(
+            (&buf[..n], back),
+            (&b"back"[..], peer.local_addr().unwrap())
+        );
+    }
+
+    let v4 = udp_who_server();
+    let v6 = udp_who_server_at("[::1]:0".parse().unwrap());
+    let server = start(cfg());
+    let (_ctrl, code, relay) = socks5(&server, None, Command::UDP_ASSOCIATE, loopback().into());
+    assert_eq!(code, 0);
+    let client = udp_client();
+    let from_v4 = relayed_source(&client, relay, v4, b"over v4");
+    let from_v6 = relayed_source(&client, relay, v6, b"over v6");
+    assert_eq!(from_v4.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+    assert_eq!(from_v6.ip(), "::1".parse::<IpAddr>().unwrap());
+    if dual {
+        assert_eq!(from_v4.port(), from_v6.port());
+    }
+    assert_eq!(relayed_source(&client, relay, v4, b"again"), from_v4);
 }
 
 #[test]
@@ -950,4 +1015,44 @@ fn udp_associate_through_vclient() {
     // An address that is not the client's own is refused as a bind.
     assert!(Dialer::bind_udp(&*near, "10.0.0.9".parse().unwrap()).is_err());
     assert!(Dialer::bind_udp(&*near, "10.0.0.1".parse().unwrap()).is_ok());
+}
+
+/// Through vclient, one association sending to an IPv4 and an IPv6
+/// destination shows both the same source port, and each reply carries its
+/// sender's family.
+#[cfg(feature = "vclient")]
+#[test]
+fn udp_associate_through_vclient_across_families() {
+    use crate::vclient::{Client, ClientConfig};
+    let client_at = |v4: &str, v6: &str| {
+        Client::new(
+            ClientConfig::default()
+                .prefix(v4.parse().unwrap())
+                .secondary_prefix(v6.parse().unwrap()),
+        )
+    };
+    let near = client_at("10.0.0.1/24", "fd00::1/64");
+    let far = client_at("10.0.0.2/24", "fd00::2/64");
+    crate::connect_l3(near.clone(), far.clone());
+    let sock = far.bind_udp(7).unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let _ = sock.send_to(&who_reply(&buf[..n], from), from);
+        }
+    });
+
+    let server = start_with(cfg(), near.clone());
+    let (_ctrl, code, relay) = socks5(&server, None, Command::UDP_ASSOCIATE, loopback().into());
+    assert_eq!(code, 0);
+    let client = udp_client();
+    let v4: SocketAddr = "10.0.0.2:7".parse().unwrap();
+    let v6: SocketAddr = "[fd00::2]:7".parse().unwrap();
+    let from_v4 = relayed_source(&client, relay, v4, b"over v4");
+    let from_v6 = relayed_source(&client, relay, v6, b"over v6");
+    assert_eq!(from_v4.ip(), "10.0.0.1".parse::<IpAddr>().unwrap());
+    assert_eq!(from_v6.ip(), "fd00::1".parse::<IpAddr>().unwrap());
+    assert_eq!(from_v4.port(), from_v6.port());
+    assert_eq!(relayed_source(&client, relay, v6, b"again"), from_v6);
+    assert_eq!(relayed_source(&client, relay, v4, b"again"), from_v4);
 }
