@@ -100,6 +100,11 @@ ovpn = [
     "purecrypto/x509",
 ]
 
+# SOCKS4/4a/5 proxy server on a host TCP port, dialing out through any
+# `socks::Dialer`. Pure std. With `vclient` also on, `vclient::Client` is a
+# dialer, so local applications can reach a virtual network.
+socks = []
+
 # Exposes crate-internal parser entry points to the fuzz targets and the
 # randomized robustness test. Not part of `full`; never enable it as a
 # dependent -- it is not covered by semver.
@@ -123,6 +128,7 @@ full = [
     "nat",
     "wg",
     "ovpn",
+    "socks",
 ]
 
 [dependencies]

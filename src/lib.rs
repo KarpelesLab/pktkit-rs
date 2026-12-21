@@ -223,3 +223,7 @@ pub mod wg;
 #[cfg(feature = "ovpn")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ovpn")))]
 pub mod ovpn;
+
+#[cfg(feature = "socks")]
+#[cfg_attr(docsrs, doc(cfg(feature = "socks")))]
+pub mod socks;

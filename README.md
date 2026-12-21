@@ -79,6 +79,7 @@ features. The default feature set has no dependencies.
 | `nat`        | Packet-level IPv4 NAT + NAT64 + ALGs (FTP, SIP, H.323, PPTP, TFTP, IRC)      |
 | `wg`         | WireGuard tunnel (Noise IK + transport)                                       |
 | `ovpn`       | OpenVPN server with TLS control, AES and ChaCha20-Poly1305                    |
+| `socks`      | SOCKS4/4a/5 server on a host port, dialing out through a virtual network      |
 | `full`       | All of the above                                                              |
 
 `full` builds on every platform. `xdp` and `afxdp` are Linux kernel interfaces
@@ -316,6 +317,28 @@ For HTTPS on native targets, enable `https` and supply trusted DER-encoded
 X.509 roots using `ClientConfig::tls_roots(vec![std::fs::read("ca.der")?])`.
 Call `http_get` with an `https://` URL. Certificate verification requires
 an explicit trust store. The client does not load the host's CA bundle.
+
+### SOCKS proxy into a virtual network
+
+`socks::Server` listens on a host TCP port and dials out through any
+`socks::Dialer`. With `vclient` enabled too, a `vclient::Client` is one, so
+local applications reach the virtual network over SOCKS4, SOCKS4a or SOCKS5
+(CONNECT and UDP ASSOCIATE, optional RFC 1929 username/password).
+Hostnames resolve on the virtual side through `Client::resolve`; set
+`virtual_dns(true)` on the client so the queries stay there too, or
+`resolve_on_host(true)` on the server to use the host's resolver instead.
+`socks::HostDialer` makes a plain SOCKS server out of the same code.
+
+```rust,ignore
+// requires: --features "socks vclient"
+use pktkit::socks::{Server, ServerConfig};
+
+// `client` is a vclient::Client wired into the virtual network.
+let cfg = ServerConfig::new("127.0.0.1:1080".parse()?)
+    .credentials([("alice", "s3cret")]);
+let server = Server::bind(cfg, client)?;
+server.spawn()?; // accepts in the background until close() or drop
+```
 
 ### WireGuard server with per-peer isolation
 

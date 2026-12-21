@@ -6,6 +6,20 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+### Added — SOCKS
+
+- `socks` feature: a SOCKS4, SOCKS4a and SOCKS5 (RFC 1928) proxy server on a
+  host TCP port whose outbound side is a `socks::Dialer`. CONNECT with
+  half-close propagation, idle and handshake timeouts and a connection cap;
+  SOCKS5 UDP ASSOCIATE with a host relay socket, source pinning to the
+  control connection's peer, and teardown with the control connection;
+  RFC 1929 username/password from a fixed list or a closure. Hostnames
+  resolve through the dialer unless `resolve_on_host` is set. BIND is
+  refused. Pure std, absent on `wasm32` apart from the `socks::codec` wire
+  formats.
+- `vclient::Client` implements `socks::Dialer` when `vclient` is enabled
+  alongside `socks`; `socks::HostDialer` dials with host sockets.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other
