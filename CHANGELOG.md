@@ -6,35 +6,101 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
-### Added — SOCKS
+### Added
 
-- `socks` feature: a SOCKS4, SOCKS4a and SOCKS5 (RFC 1928) proxy server on a
-  host TCP port whose outbound side is a `socks::Dialer`. CONNECT with
+#### SOCKS (`socks`)
+
+- A SOCKS4, SOCKS4a and SOCKS5 (RFC 1928) proxy server, `socks::Server`, on
+  a host TCP port whose outbound side is a `socks::Dialer`. CONNECT with
   half-close propagation, idle and handshake timeouts and a connection cap;
-  SOCKS5 UDP ASSOCIATE with a host relay socket, source pinning to the
-  control connection's peer, and teardown with the control connection;
-  RFC 1929 username/password from a fixed list or a closure. Hostnames
-  resolve through the dialer unless `resolve_on_host` is set. BIND is
-  refused. Pure std, absent on `wasm32` apart from the `socks::codec` wire
-  formats.
-- `vclient::Client` implements `socks::Dialer` when `vclient` is enabled
-  alongside `socks`; `socks::HostDialer` dials with host sockets.
-- A UDP association relays through one outbound socket per address family,
-  from `Dialer::bind_udp` (an unconnected `socks::DatagramSocket`), so every
-  destination sees the same source port, as DNS, QUIC, STUN and games
-  expect, and no thread is kept per destination. Replies are taken only from
-  endpoints the client has sent to. This replaces the per-destination
-  `Dialer::dial_udp` and the `socks::Datagram` trait of the earlier
-  development snapshot.
-- `Dialer::bind_udp_dual` (default `None`) offers one UDP socket for both
-  address families; a UDP association uses it when present, so IPv4 and
-  IPv6 destinations see the same source port. `vclient::Client` always
-  offers one. `HostDialer` binds `[::]:0` and keeps it if a probe to an
-  IPv4-mapped loopback address comes back (Linux and macOS by default; not
-  Windows or the BSDs, which keep one socket per family). Replies from IPv4
-  senders always carry ATYP 1, never an IPv4-mapped IPv6 address.
+  RFC 1929 username/password from a fixed list
+  (`ServerConfig::credentials`) or a closure (`ServerConfig::auth`), with
+  SOCKS4 refused whenever a login is required. Hostnames resolve through
+  the dialer unless `resolve_on_host` is set. BIND is refused. Pure std;
+  on `wasm32` only the `socks::codec` wire formats are present.
+- SOCKS5 UDP ASSOCIATE with a host relay socket, source pinning to the
+  control connection's peer, and teardown with the control connection. An
+  association relays through one outbound socket, so every destination
+  sees the same source port, as DNS, QUIC, STUN and games expect, and no
+  thread is kept per destination. Replies are taken only from endpoints
+  the client has sent to, and replies from IPv4 senders always carry
+  ATYP 1, never an IPv4-mapped IPv6 address.
+- `Dialer::bind_udp` opens an unconnected `socks::DatagramSocket` per
+  address family; `Dialer::bind_udp_dual` (default `None`) offers one
+  socket for both, which an association prefers. `vclient::Client`
+  implements `Dialer` (with `vclient` enabled) and always offers a
+  dual-family socket. `socks::HostDialer` dials with host sockets; its dual
+  socket binds `[::]:0` and is kept only if a probe to an IPv4-mapped
+  loopback address comes back (Linux and macOS by default; not Windows or
+  the BSDs, which keep one socket per family).
 
-### Added — vclient
+#### L2TP (`l2tp`)
+
+- An L2TPv2 (RFC 2661) LAC client, `l2tp::Client`. Reliable control
+  channel, one incoming call carrying PPP frames, HELLO keepalives, CDN and
+  StopCCN teardown, optional data sequencing, tunnel authentication and
+  hidden AVPs. Runs over any datagram `l2tp::Transport`; `UdpTransport`
+  (or `Client::connect_udp`) follows an LNS that answers from a new port.
+
+#### PPP (`ppp`)
+
+- A PPP client, `ppp::Ppp`, for packet transports such as L2TP (no HDLC
+  framing), exposed as an `L3Device`. The RFC 1661 option negotiation
+  automaton for LCP (MRU, Magic-Number loop detection, PFC, ACFC, Echo
+  keepalives, Protocol-/Code-Reject), PAP, CHAP-MD5 and MS-CHAPv2 client
+  authentication (with authenticator-response verification and the
+  RFC 2759 known-answer test), and IPCP with address assignment and
+  RFC 1877 DNS servers. If the peer terminates IPCP alone, leaving LCP up,
+  IPCP negotiates again (once per Terminate) instead of the link closing;
+  `on_down` reports the outage and `on_up` the renewed link.
+- `ppp::mschap`: the MS-CHAPv2 primitives and the RFC 3079 MPPE key
+  derivation: the master key, the send and receive start keys for an
+  explicit client or server `Role` (`mppe_start_keys`), and the
+  40/56/128-bit initial session keys, checked against every RFC 3079
+  sample.
+
+#### IPsec (`ipsec`)
+
+- An IKEv1 client (Main Mode, optional Aggressive Mode) with
+  pre-shared-key authentication and ESP transport mode, always UDP
+  encapsulated (RFC 3947/3948 NAT-Traversal) so it runs from unprivileged
+  userspace sockets. Protects UDP to the server's L2TP port for
+  L2TP/IPsec. AES-128/256-CBC and 3DES with HMAC-SHA1 or HMAC-SHA2-256,
+  MODP groups 14–16 (MODP-1024 on explicit opt-in), optional PFS, phase 2
+  rekeying, DPD, DELETE and NAT keepalives. `ipsec::Session` is the
+  sans-I/O core; `ipsec::Client` drives it over a host UDP socket.
+
+#### L2TP/IPsec VPN client (`l2tp-vpn`)
+
+- `l2tp::Vpn` (`l2tp` with `ppp`; IPsec with `ipsec` too, or the new
+  `l2tp-vpn` feature for all three): IPsec, L2TP and PPP as one `L3Device`
+  that connects on a background thread and reconnects with exponential
+  backoff. `on_up`/`on_down` report IPCP's address, DNS servers and MTU;
+  tear-down cascades both ways (PPP finishing closes L2TP, then deletes the
+  IPsec SA; IPsec or L2TP going down tells PPP its lower layer is gone).
+  `l2tp::IpsecTransport` carries L2TP inside an `ipsec::Client`'s ESP SA.
+- The `on_up`/`on_down` callbacks run on the VPN's background thread, one
+  at a time, each `on_up` paired with one `on_down`. `disconnect` (and
+  `L3Device::close`) from a callback returns at once and the tear-down
+  follows when the callback returns; dropping the last `Arc` there is safe
+  too. From anywhere else, `disconnect` waits for the last `on_down`, and
+  no callback runs after it returns; it also cuts short a tunnel still
+  being set up instead of waiting out `connect_timeout`. `wait_up` and
+  `connect` fail at once after `disconnect`, and from a callback.
+- `VpnConfig::ipcp_grace` (default 10 s): IPCP closing on its own is
+  reported through `on_down` at once; if it is not back within the grace
+  period, the VPN tears down and reconnects with backoff.
+
+#### NAT (`nat`)
+
+- `Nat::set_outside_addr` changes the outside address at run time, for an
+  uplink assigned one by IPCP or DHCP, dropping the mappings and
+  expectations made under the old one. Until an address is set
+  (`0.0.0.0/32` at construction), nothing is translated out.
+- `Nat::add_port_forward_by_addr`: a forward that follows its host into
+  the namespace of whichever attached device has that address.
+
+#### vclient (`vclient`)
 
 - `Client::bind_udp(port)` opens an unconnected `vclient::UdpSocket` at the
   client's addresses in both families (port 0 for an ephemeral one), with
@@ -44,123 +110,68 @@ semantic versioning once it reaches 1.0.
   Connected and unconnected sockets share one port space. `UdpConn` is
   unchanged.
 
-### Added — L2TP
+#### QEMU (`qemu`)
 
-- `l2tp` feature: an L2TPv2 (RFC 2661) LAC client. Reliable control
-  channel, one incoming call carrying PPP frames, HELLO keepalives, CDN and
-  StopCCN teardown, optional data sequencing, tunnel authentication and
-  hidden AVPs. Runs over any datagram `Transport`; `UdpTransport` follows an
-  LNS that answers from a new port.
+- `qemu::Listener::close` stops accepting and frees the port (or Unix
+  socket) before it returns, ending any `accept` or `serve` loop on it;
+  `close_peers` hangs up the VMs it accepted, which `close` leaves
+  connected, and `is_closed` reports it. The listener polls a nonblocking
+  socket to make this possible.
 
-### Added — PPP
-
-- New `ppp` feature: a PPP client engine for packet transports such as L2TP
-  (no HDLC framing), exposed as an `L3Device`. Implements the RFC 1661 option
-  negotiation automaton for LCP (MRU, Magic-Number loop detection, PFC, ACFC,
-  Echo keepalives, Protocol-/Code-Reject), PAP, CHAP-MD5 and MS-CHAPv2 client
-  authentication (with authenticator-response verification and the RFC 2759
-  known-answer test), and IPCP with address assignment and RFC 1877 DNS
-  servers. If the peer terminates IPCP alone, leaving LCP up, IPCP
-  negotiates again (once per Terminate) instead of the link closing;
-  `on_down` reports the outage and `on_up` the renewed link.
-  `ppp::mschap` also exposes the RFC 3079 MPPE key derivation:
-  the master key, the send and receive start keys for an explicit
-  client or server `Role`, and the 40/56/128-bit initial session keys,
-  checked against every RFC 3079 sample.
-
-### Added — pktkit binary and spec files
+#### Topology spec files (`spec`) and the `pktkit` binary (`cli`)
 
 - `spec` feature: TOML topology spec files. A hand-written TOML 1.0 parser
-  (no dependencies) feeds a validated model of devices, links and services;
-  unknown keys, wrong value kinds, dangling references, L2/L3 mismatches
-  and reused single devices are errors with `line:column` and "did you
-  mean" hints. `Spec::build` wires the topology, adding an `l2adapter`
-  wherever an L3 device meets an L2 one, and returns a `Topology` owning it.
-- Spec types `l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`,
-  `tun`, `tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair`, and the
-  `tcp-forward` service.
-- `cli` feature and the `pktkit` binary: `pktkit run`, `pktkit check`,
-  `pktkit types`. The format is documented in `docs/spec.md`, with
-  examples in `examples/topology/`.
-
-### Added — secrets in spec files
-
-- Every secret key of a spec (`l2tp` `password`, `psk` and `secret`;
-  `socks5` user passwords; `wg` `private_key` and `preshared_key`) takes
+  (`spec::toml`, no dependencies) feeds a validated model of devices, links
+  and services; unknown keys, wrong value kinds, dangling references, L2/L3
+  mismatches and reused single devices are errors with `line:column` and
+  "did you mean" hints. `Spec::parse` / `Spec::from_file` check a spec,
+  `Spec::build` wires it, adding an `l2adapter` wherever an L3 device meets
+  an L2 one, and returns a `Topology` owning it, whose devices `get` hands
+  out by name. Closing or dropping the `Topology` closes what it built,
+  QEMU listeners and their VMs included. `spec::type_summaries` and
+  `spec::type_keys` describe the types a build supports.
+- Device types `l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`,
+  `tun`, `tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair` and `l2tp` (with an
+  `ipsec` options table); services `tcp-forward` and `socks5` (SOCKS4/4a
+  too, optional logins). `nat` takes `outside_from = <l2tp>` and `vclient`
+  takes `dns_from = <l2tp>`, following the VPN's address and DNS servers
+  across reconnects; `nat` port forwards reach devices that joined the NAT
+  by name (each in a namespace of its own) as well as hosts on
+  `nat.inside`.
+- Every secret key (`l2tp` `password`, `psk` and `secret`; `socks5` user
+  passwords; `wg` `private_key` and `preshared_key`) takes
   `{ file = "path" }` or `{ env = "VAR" }` as well as an inline string.
   Both are read when the topology is built, so `pktkit check` works
   without them; relative paths resolve against the spec file's directory
   (`Spec::set_dir` for a spec parsed from a string), and one trailing
   newline is dropped from a file. An unset variable or unreadable file is
-  an error at the key's `line:col`.
-- Errors, `Debug` output and `pktkit check` show where a secret comes from
-  (`<secret from $VAR>`, `<secret from file …>`, `<inline secret>`), never
-  its value; `check` lists every secret that way.
+  an error at the key's `line:col`. Errors, `Debug` output and
+  `pktkit check` show where a secret comes from (`<secret from $VAR>`,
+  `<secret from file …>`, `<inline secret>`), never its value.
 - `Spec::warnings` reports secret files that do not exist and variables
   that are not set, and, on unix, inline secrets in a spec file readable by
-  group or others, and secret files that are. `pktkit check` prints them,
-  and `pktkit check --strict` fails on them. The build logs the permission
-  warnings as `warning: ` lines, which `pktkit run` prints even without
-  `-v`.
-- `spec::type_keys` returns each key's help as a `String`, marking secret
-  keys.
+  group or others, and secret files that are (`Spec::permission_warnings`).
+  The build logs the permission warnings as `warning: ` lines.
+- `cli` feature and the `pktkit` binary: `pktkit run` (prints warnings
+  even without `-v`), `pktkit check` (lists every secret by source;
+  `--strict` fails on warnings) and `pktkit types`. The format is
+  documented in `docs/spec.md`, with examples in `examples/topology/`,
+  among them `l2tp-socks.toml`: a LAN whose internet gateway is an
+  L2TP/IPsec VPN, entered through a SOCKS5 proxy.
 
-### Added — L2TP/IPsec VPN client
+#### Interoperability testing
 
-- `l2tp::Vpn` (`l2tp` with `ppp`; IPsec with `ipsec` too, or the new
-  `l2tp-vpn` feature for all three): IPsec, L2TP and PPP as one `L3Device`
-  that connects on a background thread and reconnects with exponential
-  backoff. `on_up`/`on_down` report IPCP's address, DNS servers and MTU;
-  tear-down cascades both ways (PPP finishing closes L2TP, then deletes the
-  IPsec SA; IPsec or L2TP going down tells PPP its lower layer is gone).
-  `l2tp::IpsecTransport` carries L2TP inside an `ipsec::Client`'s ESP SA.
-- `l2tp::Vpn` runs its `on_up`/`on_down` callbacks on its background
-  thread, one at a time, each `on_up` paired with one `on_down`.
-  `disconnect` (and `L3Device::close`) from a callback returns at once and
-  the tear-down follows when the callback returns; dropping the last `Arc`
-  there is safe too. From anywhere else, `disconnect` waits for the last
-  `on_down`, and no callback runs after it returns; it also cuts short a
-  tunnel still being set up instead of waiting out `connect_timeout`.
-  `wait_up`/`connect` fail at once after `disconnect`, and from a callback.
-- `VpnConfig::ipcp_grace` (default 10 s): IPCP closing on its own is
-  reported through `on_down` at once; if it is not back within the grace
-  period, the VPN tears down and reconnects with backoff.
-- `nat::Nat::set_outside_addr` changes the outside address at run time,
-  dropping the mappings made under the old one; `outside_addr()` is `None`
-  while it is `0.0.0.0`, and nothing is translated out until it is set.
-- `nat::Nat::add_port_forward_by_addr`: a forward that follows its host
-  into the namespace of whichever attached device has that address.
-- Spec device `l2tp` (with an `ipsec` options table) and service `socks5`
-  (SOCKS4/4a too, optional logins); `nat` takes `outside_from = <l2tp>`
-  and `vclient` takes `dns_from = <l2tp>`. Example:
-  `examples/topology/l2tp-socks.toml`. The `cli` feature now includes
-  `l2tp-vpn` and `socks`.
+- `.github/workflows/l2tp-interop.yml` runs the `ipsec`, `l2tp` and `ppp`
+  clients, `l2tp::Vpn` and `pktkit run examples/topology/l2tp-socks.toml`
+  (curl through its proxy) against strongSwan, xl2tpd and pppd: Main and
+  Aggressive Mode, several proposals, PAP, CHAP-MD5 and MS-CHAPv2, and
+  server-side disconnects. The server setup is in `interop/l2tp/`.
 
-### Fixed — spec
+### Changed
 
-- `nat` port forwards reach devices that joined the NAT by name (each in a
-  namespace of its own), not only hosts on `nat.inside`.
-
-### Added — IPsec
-
-- `ipsec` feature: an IKEv1 (Main Mode, optional Aggressive Mode) client with
-  pre-shared-key authentication and ESP transport mode, always UDP
-  encapsulated (RFC 3947/3948 NAT-Traversal) so it runs from unprivileged
-  userspace sockets. Protects UDP to the server's L2TP port for
-  L2TP/IPsec. AES-128/256-CBC and 3DES with HMAC-SHA1 or HMAC-SHA2-256,
-  MODP groups 14–16 (MODP-1024 on explicit opt-in), optional PFS, phase 2
-  rekeying, DPD, DELETE and NAT keepalives. `ipsec::Session` is the
-  sans-I/O core; `ipsec::Client` drives it over a host UDP socket.
-
-### Fixed
-
-- `qemu::Listener::close` stops accepting and frees the port (or Unix
-  socket) before it returns, ending any `accept` or `serve` loop on it;
-  `close_peers` hangs up the VMs it accepted, which `close` leaves
-  connected. The listener polls a nonblocking socket to make this possible.
-  A spec `Topology` closes its QEMU listeners and their VMs and joins the
-  accept threads when closed or dropped, instead of leaking them until the
-  process exits.
+- `nat::Nat::outside_addr` returns `None` while the outside address is
+  unspecified (`0.0.0.0`), not `Some(0.0.0.0)`, and a NAT in that state
+  drops outbound traffic instead of translating it to `0.0.0.0`.
 
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
