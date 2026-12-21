@@ -38,6 +38,21 @@ semantic versioning once it reaches 1.0.
   known-answer test), and IPCP with address assignment and RFC 1877 DNS
   servers. `ppp::mschap` also exposes the RFC 3079 MPPE key derivation.
 
+### Added — pktkit binary and spec files
+
+- `spec` feature: TOML topology spec files. A hand-written TOML 1.0 parser
+  (no dependencies) feeds a validated model of devices, links and services;
+  unknown keys, wrong value kinds, dangling references, L2/L3 mismatches
+  and reused single devices are errors with `line:column` and "did you
+  mean" hints. `Spec::build` wires the topology, adding an `l2adapter`
+  wherever an L3 device meets an L2 one, and returns a `Topology` owning it.
+- Spec types `l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`,
+  `tun`, `tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair`, and the
+  `tcp-forward` service.
+- `cli` feature and the `pktkit` binary: `pktkit run`, `pktkit check`,
+  `pktkit types`. The format is documented in `docs/spec.md`, with
+  examples in `examples/topology/`.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other

@@ -80,6 +80,9 @@ features. The default feature set has no dependencies.
 | `wg`         | WireGuard tunnel (Noise IK + transport)                                       |
 | `ovpn`       | OpenVPN server with TLS control, AES and ChaCha20-Poly1305                    |
 | `socks`      | SOCKS4/4a/5 server on a host port, dialing out through a virtual network      |
+
+| `spec`       | TOML topology spec files: parse, validate, build ([below](#topology-spec-files-and-the-pktkit-binary)) |
+| `cli`        | The `pktkit` binary, with every device type a spec can name                  |
 | `full`       | All of the above                                                              |
 
 `full` builds on every platform. `xdp` and `afxdp` are Linux kernel interfaces
@@ -632,6 +635,48 @@ let cfg = Config::new("eth0")
     // RX thread i, serving the i'th bound queue, runs on rx_cpus[i].
     .rx_cpus(vec![2, 3]);
 ```
+
+## Topology spec files and the `pktkit` binary
+
+Describe a topology in TOML and run it without writing Rust:
+
+```toml
+[[device]]
+name = "inet"
+type = "slirp"              # NAT onto the host's own sockets
+address = "10.0.2.2/24"
+
+[[device]]
+name = "client"
+type = "vclient"            # a virtual host with its own TCP/IP stack
+address = "10.0.2.15/24"
+connect = "inet"
+
+[[service]]
+name = "web"
+type = "tcp-forward"        # host 127.0.0.1:8080 -> through client -> 127.0.0.1:8000
+listen = "127.0.0.1:8080"
+via = "client"
+target = "127.0.0.1:8000"
+```
+
+```sh
+cargo build --release --features cli
+target/release/pktkit check topology.toml    # validate; print the resolved graph
+target/release/pktkit run -v topology.toml   # run until Ctrl-C
+```
+
+Devices (`l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`, `tun`,
+`tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair`) link with `connect`; an L3
+device meeting an L2 one gets an `l2adapter` implicitly. The whole file is
+checked before anything is built, and errors point at `line:column` with a
+"did you mean" where one fits. The parser is hand-written, so the `spec`
+feature adds no dependency. From Rust, `Spec::parse(src)?.build()?`
+returns a `Topology` whose devices you can drive directly.
+
+The format and every type's keys are in [`docs/spec.md`](docs/spec.md);
+[`examples/topology/`](examples/topology) has runnable examples, including
+a QEMU VM LAN with DHCP and NAT and a WireGuard server.
 
 ## Measuring performance
 
