@@ -28,21 +28,27 @@ LOG=$WORK/pktkit.log
 : >"$LOG"
 
 # The example as shipped, with the placeholders replaced: what a user who
-# copied it would run.
+# copied it would run. Its secrets stay where the example keeps them: the
+# PSK in vpn.psk beside the spec, the password in $VPN_PASSWORD.
 sed -e "s|^server = .*|server = \"$SERVER_IP\"|" \
-	-e "s|^psk = .*|psk = \"$PSK\"|" \
 	-e 's|^username = .*|username = "msuser"|' \
-	-e 's|^password = .*|password = "mspass"|' \
 	-e 's|^reconnect_max = .*|reconnect_max = "4s"|' \
 	"$HERE/../../examples/topology/l2tp-socks.toml" >"$SPEC"
-for want in "server = \"$SERVER_IP\"" 'username = "msuser"' "psk = \"$PSK\""; do
+for want in "server = \"$SERVER_IP\"" 'username = "msuser"' \
+	'psk = { file = "vpn.psk" }' 'password = { env = "VPN_PASSWORD" }'; do
 	grep -qF "$want" "$SPEC" || {
 		echo "the example's layout changed: no '$want' in the spec" >&2
 		exit 1
 	}
 done
+(umask 077 && printf '%s\n' "$PSK" >"$WORK/vpn.psk")
+export VPN_PASSWORD=mspass
 echo "===== spec"
-grep -v '^password\|^psk' "$SPEC"
+cat "$SPEC"
+"$PKTKIT" check --strict "$SPEC" || {
+	echo "pktkit check --strict rejected the spec" >&2
+	exit 1
+}
 
 "$PKTKIT" run -v "$SPEC" >>"$LOG" 2>&1 &
 PID=$!
