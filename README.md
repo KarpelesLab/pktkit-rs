@@ -83,6 +83,7 @@ features. The default feature set has no dependencies.
 | `l2tp`       | L2TPv2 client (LAC): control channel and a PPP session over UDP               |
 | `ppp`        | PPP client engine (LCP, PAP/CHAP-MD5/MS-CHAPv2, IPCP) as an L3 device         |
 | `ipsec`      | IPsec client for L2TP/IPsec: IKEv1 PSK + ESP in UDP (NAT-T), userspace only   |
+| `l2tp-vpn`   | `l2tp` + `ppp` + `ipsec`: `l2tp::Vpn`, the L2TP/IPsec client as one L3 device ([below](#l2tpipsec-vpn-client)) |
 | `spec`       | TOML topology spec files: parse, validate, build ([below](#topology-spec-files-and-the-pktkit-binary)) |
 | `cli`        | The `pktkit` binary, with every device type a spec can name                  |
 | `full`       | All of the above                                                              |
@@ -346,6 +347,33 @@ let cfg = ServerConfig::new("127.0.0.1:1080".parse()?)
 let server = Server::bind(cfg, client)?;
 server.spawn()?; // accepts in the background until close() or drop
 ```
+
+### L2TP/IPsec VPN client
+
+`l2tp::Vpn` puts IPsec, L2TP and PPP together into one L3 device whose
+address the server assigns, reconnecting with backoff when the link drops.
+Plug it into a NAT to give a virtual network that server as its gateway:
+
+```rust,ignore
+// requires: --features "l2tp-vpn nat"
+use pktkit::l2tp::{Vpn, VpnConfig};
+use pktkit::nat::Nat;
+use pktkit::{IpPrefix, connect_l3};
+
+let vpn = Vpn::new(VpnConfig::new("vpn.example.com", "alice", "password").psk("shared key"));
+let nat = Nat::new("192.168.77.1/24".parse()?, "0.0.0.0/32".parse()?);
+connect_l3(nat.outside(), vpn.clone());
+let n = nat.clone();
+// The outside address is IPCP's, and may change on every reconnect.
+vpn.on_up(move |link| n.set_outside_addr(IpPrefix::new(link.local.into(), 32)));
+vpn.connect(std::time::Duration::from_secs(30))?; // keeps reconnecting after
+```
+
+Without `psk` (or without the `ipsec` feature) L2TP runs over plain UDP.
+The spec file in
+[`examples/topology/l2tp-socks.toml`](examples/topology/l2tp-socks.toml)
+does the same with a SOCKS5 proxy on a host port as the way in, and names
+resolved with the VPN's DNS servers through the tunnel.
 
 ### WireGuard server with per-peer isolation
 
@@ -671,7 +699,8 @@ target/release/pktkit run -v topology.toml   # run until Ctrl-C
 ```
 
 Devices (`l2hub`, `l3hub`, `l2adapter`, `slirp`, `vclient`, `nat`, `tun`,
-`tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair`) link with `connect`; an L3
+`tap`, `wg`, `qemu`, `pcap`, `dhcp`, `impair`, `l2tp`) link with `connect`;
+services (`tcp-forward`, `socks5`) run on a `vclient`; an L3
 device meeting an L2 one gets an `l2adapter` implicitly. The whole file is
 checked before anything is built, and errors point at `line:column` with a
 "did you mean" where one fits. The parser is hand-written, so the `spec`
@@ -680,7 +709,8 @@ returns a `Topology` whose devices you can drive directly.
 
 The format and every type's keys are in [`docs/spec.md`](docs/spec.md);
 [`examples/topology/`](examples/topology) has runnable examples, including
-a QEMU VM LAN with DHCP and NAT and a WireGuard server.
+a QEMU VM LAN with DHCP and NAT, a WireGuard server, and a LAN whose
+internet gateway is an L2TP/IPsec VPN, entered through a SOCKS5 proxy.
 
 ## Measuring performance
 

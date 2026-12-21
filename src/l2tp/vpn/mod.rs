@@ -272,18 +272,24 @@ impl Vpn {
         let w = Arc::downgrade(self);
         self.ppp.on_up(move |info| {
             let Some(v) = w.upgrade() else { return };
-            {
-                let mut c = v.lock_ctl();
-                c.link = Some(info.clone());
-                if !c.closed {
-                    c.state = VpnState::Up;
-                }
-                v.cv.notify_all();
-            }
-            let fns = lock(&v.up_fns).clone();
+            // The snapshot and the link change together under `up_fns`, so
+            // a callback registered meanwhile runs exactly once: from here,
+            // or from `on_up` seeing the link.
+            let fns = {
+                let fns = lock(&v.up_fns);
+                v.lock_ctl().link = Some(info.clone());
+                fns.clone()
+            };
             for f in fns {
                 f(info);
             }
+            // Only now is the link up for `connect`: what the callbacks set
+            // up (a NAT's address, DNS) is in place when it returns.
+            let mut c = v.lock_ctl();
+            if !c.closed && c.link.is_some() {
+                c.state = VpnState::Up;
+            }
+            v.cv.notify_all();
         });
         let w = Arc::downgrade(self);
         self.ppp.on_down(move || {
@@ -345,8 +351,11 @@ impl Vpn {
     /// not call [`disconnect`](Self::disconnect) from one.
     pub fn on_up(&self, f: impl Fn(&LinkInfo) + Send + Sync + 'static) {
         let f: UpFn = Arc::new(f);
-        lock(&self.up_fns).push(f.clone());
-        let link = self.lock_ctl().link.clone();
+        let link = {
+            let mut fns = lock(&self.up_fns);
+            fns.push(f.clone());
+            self.lock_ctl().link.clone()
+        };
         if let Some(link) = link {
             f(&link);
         }

@@ -107,7 +107,7 @@ Each device is one of four **classes**:
 | class | what it is | links |
 | --- | --- | --- |
 | L2 device | one Ethernet station (`tap`, `dhcp`, `qemu` dialing, `l2adapter`) | exactly one |
-| L3 device | one IP endpoint (`vclient`, `tun`) | exactly one |
+| L3 device | one IP endpoint (`vclient`, `tun`, `l2tp`) | exactly one |
 | L2 hub | an Ethernet switch (`l2hub`) | any number of L2 devices join it |
 | L3 hub | something L3 devices join (`l3hub`, `slirp`, `nat`) | any number of L3 devices join it |
 
@@ -139,8 +139,8 @@ Some devices have **named ports**, reached as `"device.port"`:
   `default_route`, or a single L2 peer through an adapter).
 - `nat`: `inside` and `outside`, its two sides as L3 devices. Referencing
   the NAT by its bare name joins its inside in a namespace of its own;
-  `nat.inside` is the single shared inside interface (where port forwards
-  go). Its `connect` wires `outside`.
+  `nat.inside` is the single shared inside interface. Its `connect` wires
+  `outside`.
 
 ### Wrappers
 
@@ -234,6 +234,7 @@ L3 device. Object: `pktkit::vclient::Client`.
 | `address` | optional* | prefix; *required unless `dhcp = true` |
 | `address6` | optional | prefix in the other IP family, for dual stack |
 | `dns` | optional | IPs: DNS servers for name lookups |
+| `dns_from` | optional | reference to an `l2tp` device: use the DNS servers it is assigned, replacing `dns` each time it comes up; implies `virtual_dns` unless that is set |
 | `virtual_dns` | optional | send DNS over the virtual network, not the host's sockets |
 | `mtu` | optional | MTU TCP sizes segments for (default 1500) |
 | `connect` | optional | where it links |
@@ -247,19 +248,88 @@ An L3 hub on its inside; `connect` wires its outside. Ports `inside`,
 | key | | |
 | --- | --- | --- |
 | `inside` | required | IPv4 prefix of the inside interface |
-| `outside` | required | IPv4 prefix of the outside interface |
+| `outside` | one of | IPv4 prefix of the outside interface |
+| `outside_from` | one of | reference to an `l2tp` device: the outside address is the one it is assigned, set again on every reconnect (mappings made under the old address are dropped) |
 | `connect` | optional | where the outside links |
 | `defrag` | optional | reassemble IPv4 fragments before translating |
 | `alg` | optional | ALGs: any of `"ftp"`, `"tftp"`, `"sip"`, `"irc"`, `"h323"`, `"pptp"` |
 | `port_forward` | optional | `[[device.port_forward]]` entries, below |
 
-`port_forward` entries forward to hosts on the `nat.inside` interface:
+`port_forward` entries forward to the inside host with the `to` address:
+a device that joined the NAT by name (the forward follows it into its
+namespace), or else a host on the `nat.inside` interface:
 
 | key | | |
 | --- | --- | --- |
 | `proto` | required | `"tcp"` or `"udp"` |
 | `port` | required | port on the outside address |
 | `to` | required | inside IPv4 socket address |
+
+### `l2tp` — L2TP/IPsec VPN client (feature `l2tp-vpn`)
+
+A VPN client as one L3 device, whose IPv4 address the server assigns over
+PPP. It connects in the background when the topology starts and
+reconnects with exponential backoff whenever the link drops; each up and
+down is printed to stderr. Usually a `nat` connects to it, with
+`outside_from` naming it, and `vclient`s take its DNS servers with
+`dns_from`. Plain L2TP (no `psk`) needs only the `l2tp` and `ppp`
+features. Object: `pktkit::l2tp::Vpn`.
+
+| key | | |
+| --- | --- | --- |
+| `server` | required | the server's host name (resolved on every attempt) or IP |
+| `username`, `password` | required | PPP credentials |
+| `psk` | optional | IPsec pre-shared key: L2TP/IPsec (feature `ipsec`); without it, plain L2TP over UDP |
+| `ipsec` | optional | IPsec options table, below (needs `psk`) |
+| `port` | optional | plain L2TP only: the server's UDP port (default 1701) |
+| `hostname` | optional | Host Name sent to the LNS (default `"pktkit"`) |
+| `secret` | optional | L2TP tunnel secret, if the server uses one |
+| `auth` | optional | PPP authentication to accept: any of `"pap"`, `"chap"`, `"mschapv2"` (default all) |
+| `mru` | optional | PPP MRU to ask for, 576–1500 |
+| `connect_timeout` | optional | duration one attempt may take to bring the link up (default 30s) |
+| `reconnect` | optional | reconnect after the link drops (default true) |
+| `reconnect_max` | optional | cap on the doubling wait between attempts (default 60s) |
+| `connect` | optional | where the tunnel's traffic goes, if not a NAT connecting here |
+
+The `ipsec` table, as `[device.ipsec]` after the device or inline as
+`ipsec = { ... }`; every key is optional and the defaults suit current
+servers (strongSwan, libreswan, Windows RRAS, MikroTik):
+
+| key | | |
+| --- | --- | --- |
+| `ike` | | phase 1 proposals in order: `"aes256-sha256"`, `"aes128-sha256"`, `"aes256-sha1"`, `"aes128-sha1"`, `"3des-sha256"`, `"3des-sha1"` |
+| `esp` | | ESP proposals in order, same names (the hash is the HMAC) |
+| `dh` | | phase 1 groups in order: `"modp2048"` (default), `"modp3072"`, `"modp4096"`, `"modp1024"` |
+| `pfs` | | a group for perfect forward secrecy in phase 2 |
+| `allow_modp1024` | | accept the weak `"modp1024"` in `dh` or `pfs` |
+| `aggressive` | | Aggressive Mode (only if the server requires it; one `dh` group) |
+| `local_id`, `remote_id` | | identities: an IP, a host name, or `user@host` |
+| `port` | | the server's IKE port (default 500) |
+| `ike_lifetime`, `esp_lifetime` | | durations, at least 60s (defaults 8h, 1h) |
+| `dpd_interval`, `dpd_timeout` | | Dead Peer Detection (defaults 30s, 150s; `"0s"` interval: off) |
+| `keepalive` | | NAT keepalive interval (default 20s; `"0s"`: off) |
+| `handshake_timeout` | | give up on phases 1 and 2 after this long (default 30s) |
+
+```toml
+[[device]]
+name = "vpn"
+type = "l2tp"
+server = "vpn.example.com"
+psk = "ipsec-pre-shared-key"
+username = "alice"
+password = "secret"
+ipsec = { ike = ["aes256-sha256", "3des-sha1"], dh = ["modp2048"] }
+
+[[device]]
+name = "nat"
+type = "nat"
+inside = "192.168.77.1/24"
+outside_from = "vpn"        # the address the VPN is assigned
+connect = "vpn"
+```
+
+The spec file holds the credentials in clear; keep it readable by you
+alone.
 
 ### `tun` and `tap` — OS interfaces (feature `tuntap`)
 
@@ -369,6 +439,31 @@ and relayed both ways. Object: the host `std::net::TcpListener`.
 | `via` | required | reference to the `vclient` that dials |
 | `target` | required | socket address to dial in the virtual network |
 | `connect_timeout` | optional | duration (default 10s) |
+
+### `socks5` — SOCKS proxy into the virtual network (features `socks`, `vclient`)
+
+A SOCKS5 proxy on a host port (SOCKS4 and 4a too) whose connections are
+dialed from a `vclient`, and whose host names that `vclient` resolves, so
+they go wherever it routes, a VPN included. UDP ASSOCIATE relays over
+virtual UDP. Object: `pktkit::socks::Server`.
+
+| key | | |
+| --- | --- | --- |
+| `listen` | required | host socket address to accept on |
+| `via` | required | reference to the `vclient` that dials and resolves |
+| `users` | optional | `[[service.users]]` entries with `username` and `password`: require an RFC 1929 login |
+| `socks4` | optional | accept SOCKS4/4a (default true; off, and not allowed, with `users`) |
+| `udp` | optional | serve UDP ASSOCIATE (default true) |
+| `udp_addr` | optional | IP: host address the UDP relay binds and announces |
+| `resolve_on_host` | optional | resolve names with the host's resolver instead of the `vclient`'s DNS |
+| `connect_timeout` | optional | duration a dial may take (default 10s) |
+| `idle_timeout` | optional | close relays idle this long (default 5m; `"0s"`: never) |
+| `max_connections` | optional | client connections at once (default 1024) |
+
+For names to resolve through the virtual network, give the `vclient`
+`dns` (or `dns_from`) and `virtual_dns = true`;
+[`examples/topology/l2tp-socks.toml`](../examples/topology/l2tp-socks.toml)
+puts it all together.
 
 ## Running
 

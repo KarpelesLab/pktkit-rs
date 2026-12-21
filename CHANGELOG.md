@@ -73,6 +73,31 @@ semantic versioning once it reaches 1.0.
   `pktkit types`. The format is documented in `docs/spec.md`, with
   examples in `examples/topology/`.
 
+### Added — L2TP/IPsec VPN client
+
+- `l2tp::Vpn` (`l2tp` with `ppp`; IPsec with `ipsec` too, or the new
+  `l2tp-vpn` feature for all three): IPsec, L2TP and PPP as one `L3Device`
+  that connects on a background thread and reconnects with exponential
+  backoff. `on_up`/`on_down` report IPCP's address, DNS servers and MTU;
+  tear-down cascades both ways (PPP finishing closes L2TP, then deletes the
+  IPsec SA; IPsec or L2TP going down tells PPP its lower layer is gone).
+  `l2tp::IpsecTransport` carries L2TP inside an `ipsec::Client`'s ESP SA.
+- `nat::Nat::set_outside_addr` changes the outside address at run time,
+  dropping the mappings made under the old one; `outside_addr()` is `None`
+  while it is `0.0.0.0`, and nothing is translated out until it is set.
+- `nat::Nat::add_port_forward_by_addr`: a forward that follows its host
+  into the namespace of whichever attached device has that address.
+- Spec device `l2tp` (with an `ipsec` options table) and service `socks5`
+  (SOCKS4/4a too, optional logins); `nat` takes `outside_from = <l2tp>`
+  and `vclient` takes `dns_from = <l2tp>`. Example:
+  `examples/topology/l2tp-socks.toml`. The `cli` feature now includes
+  `l2tp-vpn` and `socks`.
+
+### Fixed — spec
+
+- `nat` port forwards reach devices that joined the NAT by name (each in a
+  namespace of its own), not only hosts on `nat.inside`.
+
 ### Added — IPsec
 
 - `ipsec` feature: an IKEv1 (Main Mode, optional Aggressive Mode) client with
