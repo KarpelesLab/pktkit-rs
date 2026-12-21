@@ -6,6 +6,60 @@ semantic versioning once it reaches 1.0.
 
 ## [Unreleased]
 
+## [0.1.15](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.14...v0.1.15) - 2026-12-21
+
+### Other
+
+- vpn tests wait for Up after the callbacks, not just their count
+- Vpn::disconnect returns before the goodbyes are acknowledged
+- Client::connect_cancellable abandons the handshake when told
+- pktkit types lists each section once; interop README covers the L2TP job
+- design rules for socks, ipsec, l2tp/ppp/Vpn, their interop job, and spec/cli
+- Module docs, Cargo metadata: what socks, l2tp, ppp, ipsec and spec actually do
+- Spec::from_file, and where relative secret files resolve from Rust
+- one Added/Changed layout for the unreleased features, without superseded APIs
+- current release, wasm and dependency notes for the new features, one story for the binary and the VPN
+- Vpn callbacks on the supervisor, safe disconnect from them, IPCP grace
+- renegotiate IPCP after the peer terminates it alone
+- the SOCKS e2e keeps the example's secrets in a file and the environment
+- the L2TP interop job triggers on master, pull requests and dispatch only
+- l2tp::Vpn and the l2tp-socks example against the real servers
+- secrets from a file or the environment, for every secret key
+- Dialer::bind_udp_dual
+- test one source port across families, and reply ATYP
+- one UDP socket for both families when the dialer offers it
+- Vpn reports the link up only after on_up callbacks ran; docs
+- l2tp device and socks5 service; NAT and vclient follow the VPN
+- Vpn, the L2TP/IPsec client as one reconnecting L3 device
+- set the outside address at run time, and forward by address to attached hosts
+- run the L2TP interop job on master and pull requests, like CI
+- upload-artifact v7 in the L2TP interop job
+- repeat the first Quick Mode message soon after Aggressive Mode
+- install strongSwan's openssl plugin for 3DES, quieter charon log
+- hash the NAT-T port in the Aggressive Mode NAT-D payload
+- Run the ipsec, l2tp and ppp clients against strongSwan, xl2tpd and pppd in CI
+- make the MPPE key direction explicit and check every RFC 3079 sample
+- let a Listener be closed, and close it with its spec Topology
+- avoid a nested if clippy flags in the peer eviction
+- relay each UDP association from one outbound socket
+- unconnected UDP sockets with Client::bind_udp
+- fix the wasm and spec-only builds; cover the new features
+- list the ipsec feature
+- Add an opt-in interop test for the ipsec client against a real server
+- Recover from a deleted ISAKMP SA and surface phase 2 refusals
+- Test the ipsec client against independent known answers and a PSK responder
+- Add an ipsec feature: IKEv1 PSK client with ESP in UDP for L2TP/IPsec
+- list the l2tp and ppp features, fix the feature table
+- Document the spec format, the pktkit binary and how to add a type
+- Add the pktkit binary and example topologies
+- Add the spec model, builder registry and device/service types
+- Add a hand-written TOML 1.0 parser for topology spec files
+- Add a PPP client engine (LCP, PAP/CHAP/MS-CHAPv2, IPCP) behind the ppp feature
+- Test the L2TP client against a scripted LNS and document it
+- Add an L2TPv2 LAC client behind the l2tp feature
+- Add a SOCKS proxy server that dials through a pktkit virtual network
+- Add SOCKS4/4a/5 wire codecs
+
 ### Added
 
 #### SOCKS (`socks`)
