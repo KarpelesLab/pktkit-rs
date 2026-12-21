@@ -53,6 +53,10 @@ pub struct Engine {
     /// Network phase while LCP is open.
     authed: bool,
     started: bool,
+    /// The peer terminated an open IPCP: once the Terminate-Ack has had
+    /// its restart period, IPCP negotiates again instead of the link
+    /// closing for want of a network protocol.
+    ipcp_restart: bool,
     echo_next: Option<Instant>,
     echo_pending: u32,
     // What the peer agreed to receive, valid while LCP is open.
@@ -97,6 +101,7 @@ impl Engine {
             auth: AuthClient::default(),
             authed: false,
             started: false,
+            ipcp_restart: false,
             echo_next: None,
             echo_pending: 0,
             tx_pfc: false,
@@ -188,6 +193,7 @@ impl Engine {
                 return;
             }
             e.started = true;
+            e.ipcp_restart = false;
             e.last_error = None;
             e.lcp_o.loops = 0;
             // The transport is there already: Open and Up together.
@@ -281,9 +287,16 @@ impl Engine {
             // NCP packets before the Network phase are silently discarded
             // (RFC 1661 §3.6).
             IPCP if lcp_open && self.authed => {
-                if let Some((code, id, data)) = wire::parse_ctl(info)
-                    && !self.ipcp.input(&mut self.ipcp_o, code, id, data, out)
-                {
+                let Some((code, id, data)) = wire::parse_ctl(info) else {
+                    return;
+                };
+                // RFC 1661 §3.7 lets the peer close one NCP and leave the
+                // link up, as servers do to renumber a client: we want IP,
+                // so we ask for it again (see `drain`).
+                if code == super::fsm::TERM_REQ && self.ipcp.state() == State::Opened {
+                    self.ipcp_restart = true;
+                }
+                if !self.ipcp.input(&mut self.ipcp_o, code, id, data, out) {
                     self.ipcp
                         .send_code_reject(info, self.peer_mru as usize, out);
                 }
@@ -329,10 +342,17 @@ impl Engine {
                     return;
                 }
                 match u16::from_be_bytes([data[0], data[1]]) {
-                    IPCP => self.ipcp.rxj(false, out),
+                    // Not a pause the peer may end: no restart.
+                    IPCP => {
+                        self.ipcp_restart = false;
+                        self.ipcp.rxj(false, out);
+                    }
                     // We stop sending datagrams the peer cannot take, which
                     // closing IPCP achieves.
-                    IPV4 => self.ipcp.close(out),
+                    IPV4 => {
+                        self.ipcp_restart = false;
+                        self.ipcp.close(out);
+                    }
                     _ => {}
                 }
             }
@@ -383,6 +403,16 @@ impl Engine {
                         self.notes.push(Note::Down);
                     }
                 }
+                // Once per peer Terminate: a restarted negotiation that
+                // fails in turn ends the link below.
+                (IPCP, Layer::Finished)
+                    if self.lcp.state() == State::Opened && self.ipcp_restart =>
+                {
+                    self.ipcp_restart = false;
+                    // Stopped -> Closed -> Req-Sent: a fresh Configure-Request.
+                    self.ipcp.close(out);
+                    self.ipcp.open(&mut self.ipcp_o, out);
+                }
                 // With no network protocol left the link has no purpose
                 // (RFC 1661 §3.7).
                 (IPCP, Layer::Finished) if self.lcp.state() == State::Opened => {
@@ -423,6 +453,7 @@ impl Engine {
         self.echo_next = None;
         self.auth.reset();
         self.authed = false;
+        self.ipcp_restart = false;
         self.ipcp.down(out);
     }
 

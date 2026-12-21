@@ -307,7 +307,10 @@ impl Ppp {
         *self.on_up.lock().unwrap() = Some(Arc::new(f));
     }
 
-    /// Called each time IPCP closes after having been open.
+    /// Called each time IPCP closes after having been open. That need not
+    /// end the link: if the peer terminated IPCP alone, LCP stays up and
+    /// IPCP negotiates again, so [`on_up`](Self::on_up) may follow without
+    /// [`on_finished`](Self::on_finished) in between.
     pub fn on_down(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.on_down.lock().unwrap() = Some(Arc::new(f));
     }

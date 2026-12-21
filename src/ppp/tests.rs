@@ -42,6 +42,9 @@ struct Server {
     bad_authenticator: bool,
     answer_echo: bool,
     silent: bool,
+    /// Answer IPCP Configure-Requests with Terminate-Ack, as a peer whose
+    /// IPCP is closed does.
+    ipcp_closed: bool,
     /// Send everything but LCP compressed once LCP is open.
     compress: bool,
     assign: Ipv4Addr,
@@ -77,6 +80,7 @@ impl Server {
             bad_authenticator: false,
             answer_echo: true,
             silent: false,
+            ipcp_closed: false,
             compress: true,
             assign: Ipv4Addr::new(10, 0, 0, 2),
             addr: Ipv4Addr::new(10, 0, 0, 1),
@@ -184,6 +188,7 @@ impl Server {
                 }
             }
             (CHAP, 2) => self.chap_response(id, data, &mut r),
+            (IPCP, 1) if self.ipcp_closed => r.push(self.pkt(IPCP, 6, id, &[])),
             (IPCP, 1) => {
                 let mut nak = Vec::new();
                 let mut rej = Vec::new();
@@ -723,6 +728,48 @@ fn peer_protocol_rejects_ipcp() {
     }
     assert_eq!(h.ppp.state(), PppState::Dead);
     assert!(h.ppp.last_error().unwrap().contains("IPCP"));
+}
+
+#[test]
+fn peer_terminating_ipcp_alone_gets_it_renegotiated() {
+    let mut h = Harness::new(cfg(), Server::new(None));
+    h.start();
+    assert_up(&h);
+    let reqs = h.srv.sent(IPCP, 1);
+    h.inject(&ctl(IPCP, 5, 40, b"renumber"));
+    assert_eq!(h.srv.sent(IPCP, 6), 1, "Terminate-Ack");
+    assert_eq!(h.downs.load(Ordering::SeqCst), 1);
+    assert_eq!(h.ppp.state(), PppState::Network);
+    assert!(h.ppp.send(Packet::from_slice(&ipv4_packet())).is_err());
+    // One restart period for the Ack to land, then we ask again.
+    h.advance(Duration::from_secs(4));
+    assert!(h.srv.sent(IPCP, 1) > reqs, "a fresh Configure-Request");
+    // The peer's own request completes the negotiation.
+    h.inject(&ctl(IPCP, 1, 41, &opts(&[(3, &[10, 0, 0, 1])])));
+    assert_up(&h);
+    assert_eq!(h.ups.lock().unwrap().len(), 2);
+    assert_eq!(h.finished.load(Ordering::SeqCst), 0);
+    assert_eq!(h.srv.sent(LCP, 5), 0, "LCP never closed");
+}
+
+#[test]
+fn ipcp_restart_refused_ends_the_link() {
+    let mut h = Harness::new(cfg(), Server::new(None));
+    h.start();
+    assert_up(&h);
+    h.srv.ipcp_closed = true;
+    let reqs = h.srv.sent(IPCP, 1);
+    h.inject(&ctl(IPCP, 5, 40, &[]));
+    // The restart is tried once; when it runs out of Configure-Requests
+    // the link has no network protocol left and closes.
+    for _ in 0..15 {
+        h.advance(Duration::from_secs(4));
+    }
+    assert_eq!(h.ppp.state(), PppState::Dead);
+    assert!(h.ppp.last_error().unwrap().contains("IPCP"));
+    assert_eq!(h.finished.load(Ordering::SeqCst), 1);
+    assert_eq!(h.downs.load(Ordering::SeqCst), 1);
+    assert_eq!(h.srv.sent(IPCP, 1) - reqs, 10, "max_configure retries");
 }
 
 #[test]
