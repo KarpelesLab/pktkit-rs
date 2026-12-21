@@ -120,6 +120,11 @@ ppp = [
     "purecrypto/rng",
 ]
 
+# The L2TP/IPsec VPN client (`l2tp::Vpn`): IPsec, L2TP and PPP stacked into
+# one L3 device that reconnects by itself. `l2tp` with `ppp` alone gives the
+# plain-L2TP version.
+l2tp-vpn = ["l2tp", "ppp", "ipsec"]
+
 # Topology spec files: a TOML parser, the device/link/service model and the
 # builder that turns a spec into running devices. Pure std; each device type
 # a spec can name is behind the feature of the module it builds.
@@ -139,6 +144,8 @@ cli = [
     "vclient",
     "nat",
     "wg",
+    "socks",
+    "l2tp-vpn",
 ]
 
 # IPsec client for L2TP/IPsec: IKEv1 with pre-shared keys and ESP in UDP
@@ -180,6 +187,7 @@ full = [
     "spec",
     "cli",
     "ipsec",
+    "l2tp-vpn",
 ]
 
 [dependencies]

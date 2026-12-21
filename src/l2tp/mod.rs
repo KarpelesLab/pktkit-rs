@@ -18,18 +18,29 @@
 //! With a [secret](Config::secret), tunnel authentication (Challenge and
 //! Challenge Response AVPs) runs both ways, and hidden AVPs can be sent
 //! ([`Config::hide_avps`]) and are always understood.
+//!
+//! With the `ppp` feature on as well (and not on `wasm32`), `Vpn` puts the
+//! whole client together: IPsec when the `ipsec` feature is on and a PSK is
+//! given, L2TP, and PPP, as one L3 device that reconnects by itself. The
+//! `l2tp-vpn` feature turns on all three.
 
 mod client;
 mod config;
 mod reliable;
 #[cfg(not(target_family = "wasm"))]
 mod udp;
+#[cfg(all(feature = "ppp", not(target_family = "wasm")))]
+mod vpn;
 mod wire;
 
 pub use client::{Client, DownReason, State};
 pub use config::{BEARER_ANALOG, BEARER_DIGITAL, Config, FRAMING_ASYNC, FRAMING_SYNC};
 #[cfg(not(target_family = "wasm"))]
 pub use udp::{DEFAULT_PORT, UdpTransport};
+#[cfg(all(feature = "ppp", feature = "ipsec", not(target_family = "wasm")))]
+pub use vpn::IpsecTransport;
+#[cfg(all(feature = "ppp", not(target_family = "wasm")))]
+pub use vpn::{Vpn, VpnConfig, VpnState};
 pub use wire::ResultCode;
 
 use crate::Result;

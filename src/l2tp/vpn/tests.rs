@@ -1,0 +1,841 @@
+//! The VPN against a fake server: an LNS, a PPP authenticator handing out
+//! addresses and DNS servers, and whatever IP endpoint a test puts behind
+//! it, over loopback UDP or (with `ipsec`) inside ESP.
+
+use super::super::wire::{self, ControlBuilder, avp, msg};
+use super::*;
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+
+const PEER_ADDR: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 1);
+const ASSIGNED: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
+const DNS1: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 53);
+const DNS2: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 54);
+
+const LCP: u16 = 0xc021;
+const PAP: u16 = 0xc023;
+const IPCP: u16 = 0x8021;
+const IPV4: u16 = 0x0021;
+
+fn ppp_frame(proto: u16, info: &[u8]) -> Vec<u8> {
+    let mut f = vec![0xff, 0x03];
+    f.extend_from_slice(&proto.to_be_bytes());
+    f.extend_from_slice(info);
+    f
+}
+
+/// Protocol and information field, whichever compressions were used.
+fn ppp_decode(f: &[u8]) -> Option<(u16, &[u8])> {
+    let f = f.strip_prefix(&[0xff, 0x03]).unwrap_or(f);
+    if f.first()? & 1 == 1 {
+        Some((u16::from(f[0]), &f[1..]))
+    } else {
+        Some((u16::from_be_bytes([f[0], *f.get(1)?]), &f[2..]))
+    }
+}
+
+fn ctl(code: u8, id: u8, data: &[u8]) -> Vec<u8> {
+    let mut p = vec![code, id];
+    p.extend_from_slice(&((data.len() + 4) as u16).to_be_bytes());
+    p.extend_from_slice(data);
+    p
+}
+
+/// The authenticator end of PPP: LCP asking for PAP, then IPCP handing
+/// out `ASSIGNED` and two DNS servers.
+struct PppPeer {
+    user: String,
+    password: String,
+    id: u8,
+    lcp_req_sent: bool,
+    acked_client: bool,
+    acked_by_client: bool,
+    /// Every control packet received, as (protocol, code).
+    log: Vec<(u16, u8)>,
+}
+
+impl PppPeer {
+    fn new() -> Self {
+        PppPeer {
+            user: "alice".into(),
+            password: "s3cret".into(),
+            id: 0,
+            lcp_req_sent: false,
+            acked_client: false,
+            acked_by_client: false,
+            log: Vec::new(),
+        }
+    }
+
+    fn next_id(&mut self) -> u8 {
+        self.id = self.id.wrapping_add(1);
+        self.id
+    }
+
+    fn lcp_req(&mut self) -> Vec<u8> {
+        let id = self.next_id();
+        // Authentication-Protocol: PAP.
+        ppp_frame(LCP, &ctl(1, id, &[3, 4, 0xc0, 0x23]))
+    }
+
+    /// Frames to send back, and an IPv4 packet if that is what came.
+    fn handle(&mut self, frame: &[u8]) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        let mut r = Vec::new();
+        let Some((proto, info)) = ppp_decode(frame) else {
+            return (r, None);
+        };
+        if proto == IPV4 {
+            return (r, Some(info.to_vec()));
+        }
+        if info.len() < 4 {
+            return (r, None);
+        }
+        let (code, id) = (info[0], info[1]);
+        let len = (u16::from_be_bytes([info[2], info[3]]) as usize).min(info.len());
+        let data = &info[4..len];
+        self.log.push((proto, code));
+        match (proto, code) {
+            (LCP, 1) => {
+                if !self.lcp_req_sent {
+                    self.lcp_req_sent = true;
+                    r.push(self.lcp_req());
+                }
+                r.push(ppp_frame(LCP, &ctl(2, id, data)));
+                self.acked_client = true;
+            }
+            (LCP, 2) => self.acked_by_client = true,
+            (LCP, 3 | 4) => r.push(self.lcp_req()),
+            (LCP, 5) => {
+                r.push(ppp_frame(LCP, &ctl(6, id, &[])));
+                self.acked_client = false;
+                self.acked_by_client = false;
+                self.lcp_req_sent = false;
+            }
+            (LCP, 9) => {
+                let mut d = vec![0; 4];
+                d.extend_from_slice(data.get(4..).unwrap_or_default());
+                r.push(ppp_frame(LCP, &ctl(10, id, &d)));
+            }
+            (PAP, 1) => {
+                let ulen = data[0] as usize;
+                let user = &data[1..1 + ulen];
+                let plen = data[1 + ulen] as usize;
+                let pw = &data[2 + ulen..2 + ulen + plen];
+                if user == self.user.as_bytes() && pw == self.password.as_bytes() {
+                    r.push(ppp_frame(PAP, &ctl(2, id, &[0])));
+                    let id = self.next_id();
+                    let mut o = vec![3, 6];
+                    o.extend_from_slice(&PEER_ADDR.octets());
+                    r.push(ppp_frame(IPCP, &ctl(1, id, &o)));
+                } else {
+                    r.push(ppp_frame(PAP, &ctl(3, id, b"\x03bad")));
+                }
+            }
+            (IPCP, 1) => {
+                let (mut nak, mut rej) = (Vec::new(), Vec::new());
+                let mut o = data;
+                while o.len() >= 2 && o[1] >= 2 && o.len() >= o[1] as usize {
+                    let (opt, rest) = o.split_at(o[1] as usize);
+                    o = rest;
+                    let want = match opt[0] {
+                        3 => ASSIGNED,
+                        129 => DNS1,
+                        131 => DNS2,
+                        _ => {
+                            rej.extend_from_slice(opt);
+                            continue;
+                        }
+                    };
+                    if opt[2..] != want.octets() {
+                        nak.extend_from_slice(&[opt[0], 6]);
+                        nak.extend_from_slice(&want.octets());
+                    }
+                }
+                let (code, body) = if !rej.is_empty() {
+                    (4, rej)
+                } else if !nak.is_empty() {
+                    (3, nak)
+                } else {
+                    (2, data.to_vec())
+                };
+                r.push(ppp_frame(IPCP, &ctl(code, id, &body)));
+            }
+            _ => {}
+        }
+        (r, None)
+    }
+}
+
+/// The LNS: just enough of the control channel to set up one call, and
+/// the PPP peer behind its session.
+struct Lns {
+    tid: u16,
+    sid: u16,
+    client_tid: u16,
+    client_sid: u16,
+    ns: u16,
+    nr: u16,
+    ppp: PppPeer,
+    /// Message types received, in order.
+    seen: Vec<u16>,
+}
+
+impl Lns {
+    fn new() -> Self {
+        Lns {
+            tid: 0x0a0a,
+            sid: 0x0b0b,
+            client_tid: 0,
+            client_sid: 0,
+            ns: 0,
+            nr: 0,
+            ppp: PppPeer::new(),
+            seen: Vec::new(),
+        }
+    }
+
+    fn msg(&mut self, session: u16, f: impl FnOnce(&mut ControlBuilder<'_>)) -> Vec<u8> {
+        let mut b = ControlBuilder::new(self.client_tid, session, None);
+        f(&mut b);
+        let mut m = b.finish();
+        wire::set_ns_nr(&mut m, self.ns, self.nr);
+        self.ns = self.ns.wrapping_add(1);
+        m
+    }
+
+    fn zlb(&self) -> Vec<u8> {
+        wire::build_zlb(self.client_tid, self.ns, self.nr)
+    }
+
+    fn data(&self, frame: &[u8]) -> Vec<u8> {
+        wire::build_data(self.client_tid, self.client_sid, None, false, frame)
+    }
+
+    fn stopccn(&mut self) -> Vec<u8> {
+        let rc = super::super::ResultCode::new(1, None, "").encode();
+        let tid = self.tid;
+        self.msg(0, |b| {
+            b.avp_u16(true, avp::MESSAGE_TYPE, msg::STOPCCN)
+                .avp_u16(true, avp::ASSIGNED_TUNNEL_ID, tid)
+                .avp(true, avp::RESULT_CODE, &rc);
+        })
+    }
+
+    /// Datagrams to send back, and IPv4 packets for the far end.
+    fn handle(&mut self, d: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (mut out, mut ip) = (Vec::new(), Vec::new());
+        let Some((h, body)) = wire::parse_header(d) else {
+            return (out, ip);
+        };
+        if !h.control {
+            if h.session_id == self.sid {
+                let (frames, pkt) = self.ppp.handle(body);
+                out.extend(frames.iter().map(|f| self.data(f)));
+                ip.extend(pkt);
+            }
+            return (out, ip);
+        }
+        let Ok(c) = wire::decode_control(body, None) else {
+            return (out, ip);
+        };
+        let Some(t) = c.msg_type else {
+            return (out, ip);
+        };
+        let (ns, _) = h.seq.expect("control messages are sequenced");
+        if ns != self.nr {
+            // A retransmission: acknowledge again.
+            out.push(self.zlb());
+            return (out, ip);
+        }
+        self.nr = self.nr.wrapping_add(1);
+        self.seen.push(t);
+        match t {
+            msg::SCCRQ => {
+                self.client_tid = c.assigned_tunnel_id.expect("SCCRQ names its tunnel");
+                let tid = self.tid;
+                let m = self.msg(0, |b| {
+                    b.avp_u16(true, avp::MESSAGE_TYPE, msg::SCCRP)
+                        .avp(true, avp::PROTOCOL_VERSION, &[1, 0])
+                        .avp(true, avp::HOST_NAME, b"lns")
+                        .avp(true, avp::FRAMING_CAPABILITIES, &3u32.to_be_bytes())
+                        .avp_u16(true, avp::ASSIGNED_TUNNEL_ID, tid);
+                });
+                out.push(m);
+            }
+            msg::ICRQ => {
+                self.client_sid = c.assigned_session_id.expect("ICRQ names its session");
+                let (sid, to) = (self.sid, self.client_sid);
+                let m = self.msg(to, |b| {
+                    b.avp_u16(true, avp::MESSAGE_TYPE, msg::ICRP).avp_u16(
+                        true,
+                        avp::ASSIGNED_SESSION_ID,
+                        sid,
+                    );
+                });
+                out.push(m);
+            }
+            _ => out.push(self.zlb()),
+        }
+        (out, ip)
+    }
+}
+
+type Sink = Box<dyn Fn(&[u8]) + Send + Sync>;
+
+/// The fake server's state and its two outputs: datagrams to the client,
+/// and IP packets to whatever stands behind the PPP peer.
+struct Server {
+    lns: Mutex<Lns>,
+    to_client: Mutex<Option<Sink>>,
+    ip_out: Mutex<Option<Sink>>,
+}
+
+impl Server {
+    fn new() -> Arc<Server> {
+        Arc::new(Server {
+            lns: Mutex::new(Lns::new()),
+            to_client: Mutex::new(None),
+            ip_out: Mutex::new(None),
+        })
+    }
+
+    /// Handle one datagram from the client. Nothing is locked while the
+    /// outputs run: the far end may answer from inside its `send`.
+    fn input(&self, d: &[u8]) {
+        let (out, ip) = self.lns.lock().unwrap().handle(d);
+        self.send_client(&out);
+        if let Some(f) = &*self.ip_out.lock().unwrap() {
+            for p in ip {
+                f(&p);
+            }
+        }
+    }
+
+    fn send_client(&self, out: &[Vec<u8>]) {
+        if let Some(f) = &*self.to_client.lock().unwrap() {
+            for d in out {
+                f(d);
+            }
+        }
+    }
+
+    /// Send an IPv4 packet to the client through the tunnel.
+    fn inject_ip(&self, pkt: &[u8]) {
+        let d = self.lns.lock().unwrap().data(&ppp_frame(IPV4, pkt));
+        self.send_client(&[d]);
+    }
+
+    fn stopccn(&self) {
+        let d = self.lns.lock().unwrap().stopccn();
+        self.send_client(&[d]);
+    }
+
+    fn seen(&self) -> Vec<u16> {
+        self.lns.lock().unwrap().seen.clone()
+    }
+
+    fn ppp_log(&self) -> Vec<(u16, u8)> {
+        self.lns.lock().unwrap().ppp.log.clone()
+    }
+
+    /// Answer IP with IP: swap the addresses and send it back.
+    fn reflect(self: &Arc<Self>) {
+        let w = Arc::downgrade(self);
+        *self.ip_out.lock().unwrap() = Some(Box::new(move |p| {
+            let Some(s) = w.upgrade() else { return };
+            let mut p = p.to_vec();
+            let (src, dst) = (p[12..16].to_vec(), p[16..20].to_vec());
+            p[12..16].copy_from_slice(&dst);
+            p[16..20].copy_from_slice(&src);
+            s.inject_ip(&p);
+        }));
+    }
+}
+
+/// The server on a loopback UDP socket, served by a thread until dropped.
+struct UdpServer {
+    server: Arc<Server>,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdpServer {
+    fn start(server: Arc<Server>) -> UdpServer {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        sock.set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let peer = Arc::new(Mutex::new(None::<SocketAddr>));
+        let (s2, p2) = (sock.clone(), peer.clone());
+        *server.to_client.lock().unwrap() = Some(Box::new(move |d| {
+            if let Some(to) = *p2.lock().unwrap() {
+                let _ = s2.send_to(d, to);
+            }
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (srv, st) = (server.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while !st.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    *peer.lock().unwrap() = Some(from);
+                    srv.input(&buf[..n]);
+                }
+            }
+        });
+        UdpServer {
+            server,
+            addr,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for UdpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn plain_config(server: SocketAddr) -> VpnConfig {
+    VpnConfig::new("127.0.0.1", "alice", "s3cret")
+        .l2tp_port(server.port())
+        .l2tp(
+            Config::new("lac")
+                .local_addr("127.0.0.1:0".parse().unwrap())
+                .retransmit_initial(Duration::from_millis(200)),
+        )
+        .connect_timeout(Duration::from_secs(10))
+        .backoff_min(Duration::from_millis(50))
+}
+
+fn ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let udp = crate::build::build_udp(src.into(), dst.into(), 4000, 7, payload);
+    crate::build::build_ipv4(src, dst, crate::Protocol::UDP, 64, &udp)
+}
+
+fn wait_until(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + limit;
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn plain_udp_comes_up_carries_ip_and_closes_top_down() {
+    let srv = Server::new();
+    srv.reflect();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let ups = Arc::new(Mutex::new(Vec::new()));
+    let u2 = ups.clone();
+    vpn.on_up(move |l| u2.lock().unwrap().push(l.clone()));
+    let downs = Arc::new(Mutex::new(Vec::new()));
+    let d2 = downs.clone();
+    vpn.on_down(move |why| d2.lock().unwrap().push(why.to_string()));
+
+    let link = vpn.connect(Duration::from_secs(10)).unwrap();
+    assert_eq!(link.local, ASSIGNED);
+    assert_eq!(link.peer, Some(PEER_ADDR));
+    assert_eq!(link.dns, [DNS1, DNS2]);
+    assert_eq!(vpn.state(), VpnState::Up);
+    assert_eq!(ups.lock().unwrap().len(), 1);
+    assert_eq!(vpn.addr(), IpPrefix::new(IpAddr::V4(ASSIGNED), 32));
+    assert!(vpn.l2tp().is_some());
+
+    // IP both ways through the device.
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    vpn.set_handler(Arc::new(move |p| {
+        let _ = tx.lock().unwrap().send(p.as_bytes().to_vec());
+        Ok(())
+    }));
+    let pkt = ipv4_udp(ASSIGNED, Ipv4Addr::new(192, 0, 2, 9), b"ping");
+    vpn.send(Packet::from_slice(&pkt)).unwrap();
+    let back = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(&back[12..16], &[192, 0, 2, 9]);
+    assert_eq!(&back[16..20], &ASSIGNED.octets());
+    assert!(back.ends_with(b"ping"));
+
+    // A registration after the fact hears about the link at once.
+    let late = Arc::new(Mutex::new(None));
+    let l2 = late.clone();
+    vpn.on_up(move |l| *l2.lock().unwrap() = Some(l.local));
+    assert_eq!(*late.lock().unwrap(), Some(ASSIGNED));
+
+    vpn.disconnect();
+    assert_eq!(vpn.state(), VpnState::Closed);
+    // LCP said goodbye before L2TP did: CDN, then StopCCN.
+    assert!(srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
+    let seen = srv.seen();
+    let tail: Vec<u16> = seen
+        .iter()
+        .copied()
+        .filter(|t| *t >= msg::STOPCCN)
+        .collect();
+    assert!(tail.ends_with(&[msg::CDN, msg::STOPCCN]), "{seen:?}");
+    assert_eq!(downs.lock().unwrap().len(), 1);
+    assert!(vpn.send(Packet::from_slice(&pkt)).is_err());
+}
+
+#[test]
+fn wrong_password_fails_connect_and_stops_without_reconnect() {
+    let udp = UdpServer::start(Server::new());
+    let mut cfg = plain_config(udp.addr).reconnect(false);
+    cfg.ppp = PppConfig::new("alice", "wrong");
+    let vpn = Vpn::new(cfg);
+    let e = vpn.connect(Duration::from_secs(10)).unwrap_err();
+    assert!(e.to_string().contains("ppp"), "{e}");
+    wait_until(Duration::from_secs(10), "closed", || {
+        vpn.state() == VpnState::Closed
+    });
+    // PPP's failure took L2TP down with it.
+    wait_until(Duration::from_secs(5), "StopCCN", || {
+        udp.server.seen().contains(&msg::STOPCCN)
+    });
+    assert!(vpn.last_error().is_some());
+}
+
+#[test]
+fn server_stopccn_takes_the_link_down_and_it_reconnects() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let downs = Arc::new(Mutex::new(Vec::new()));
+    let d2 = downs.clone();
+    vpn.on_down(move |why| d2.lock().unwrap().push(why.to_string()));
+    let ups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let u2 = ups.clone();
+    vpn.on_up(move |_| {
+        u2.fetch_add(1, Ordering::SeqCst);
+    });
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let first = vpn.l2tp().unwrap();
+
+    // A fresh LNS for the next tunnel, then the old one hangs up.
+    srv.stopccn();
+    wait_until(Duration::from_secs(5), "down", || {
+        !downs.lock().unwrap().is_empty()
+    });
+    assert!(downs.lock().unwrap()[0].contains("StopCCN"), "{downs:?}");
+    *srv.lns.lock().unwrap() = Lns::new();
+    wait_until(Duration::from_secs(10), "back up", || {
+        ups.load(Ordering::SeqCst) == 2
+    });
+    assert_eq!(vpn.state(), VpnState::Up);
+    assert!(!Arc::ptr_eq(&first, &vpn.l2tp().unwrap()));
+    assert_eq!(first.state(), L2tpState::Closed);
+    vpn.disconnect();
+}
+
+#[test]
+fn unreachable_server_backs_off_and_close_interrupts() {
+    // Nothing answers here.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let cfg = plain_config(silent.local_addr().unwrap())
+        .connect_timeout(Duration::from_millis(300))
+        .backoff_min(Duration::from_secs(30));
+    let vpn = Vpn::new(cfg);
+    let e = vpn.connect(Duration::from_secs(5)).unwrap_err();
+    assert!(e.to_string().contains("l2tp"), "{e}");
+    wait_until(Duration::from_secs(5), "waiting", || {
+        vpn.state() == VpnState::Waiting
+    });
+    let t0 = std::time::Instant::now();
+    vpn.disconnect();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    assert_eq!(vpn.state(), VpnState::Closed);
+    assert!(vpn.start().is_err());
+}
+
+#[test]
+fn names_resolve_and_bad_ones_say_so() {
+    assert_eq!(
+        resolve("192.0.2.1").unwrap(),
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))
+    );
+    assert!(resolve("localhost").unwrap().is_loopback());
+    let e = resolve("no-such-host.invalid").unwrap_err();
+    assert!(e.to_string().contains("no-such-host.invalid"), "{e}");
+}
+
+#[test]
+fn config_debug_hides_secrets() {
+    let cfg = VpnConfig::new("vpn.example.com", "alice", "hunter2")
+        .l2tp(Config::new("lac").secret("tunnel-secret"));
+    #[cfg(feature = "ipsec")]
+    let cfg = cfg.psk("the-psk");
+    let s = format!("{cfg:?}");
+    for secret in ["hunter2", "tunnel-secret", "the-psk"] {
+        assert!(!s.contains(secret), "{s}");
+    }
+    assert!(s.contains("vpn.example.com"));
+}
+
+/// The whole scenario: a SOCKS5 client on the host reaches a TCP echo
+/// server on the far side of the tunnel, through a vclient, a NAT whose
+/// outside address IPCP assigned, and the VPN; the name it asks for
+/// resolves through the tunnel with the DNS servers IPCP gave.
+#[cfg(all(feature = "vclient", feature = "nat", feature = "socks"))]
+#[test]
+fn socks5_through_vclient_nat_and_vpn_reaches_the_far_side() {
+    use crate::nat::Nat;
+    use crate::vclient::{Client as VClient, ClientConfig};
+    use std::io::{Read, Write};
+
+    const FAR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+
+    // The far end: a TCP echo server, and DNS answered for it.
+    let far = VClient::new(ClientConfig::default().prefix("198.51.100.10/24".parse().unwrap()));
+    let listener = far.listen_tcp(7).unwrap();
+    std::thread::spawn(move || {
+        while let Ok(conn) = listener.accept() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = conn.read(&mut buf) {
+                    if n == 0 || conn.write(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = conn.close();
+            });
+        }
+    });
+    let srv = Server::new();
+    {
+        let far2 = far.clone();
+        let w = Arc::downgrade(&srv);
+        *srv.ip_out.lock().unwrap() = Some(Box::new(move |p| {
+            if let Some(answer) = dns_answer(p, FAR) {
+                if let Some(s) = w.upgrade() {
+                    s.inject_ip(&answer);
+                }
+                return;
+            }
+            let _ = far2.send(Packet::from_slice(p));
+        }));
+        let w = Arc::downgrade(&srv);
+        far.set_handler(Arc::new(move |p| {
+            if let Some(s) = w.upgrade() {
+                s.inject_ip(p.as_bytes());
+            }
+            Ok(())
+        }));
+    }
+    let udp = UdpServer::start(srv.clone());
+
+    // Our side: vclient -> NAT -> VPN, the NAT's outside from IPCP and the
+    // vclient's DNS too.
+    let vpn = Vpn::new(plain_config(udp.addr));
+    let nat = Nat::new(
+        "192.168.77.1/24".parse().unwrap(),
+        "0.0.0.0/32".parse().unwrap(),
+    );
+    crate::connect_l3(nat.outside(), vpn.clone());
+    let client = VClient::new(
+        ClientConfig::default()
+            .prefix("192.168.77.2/24".parse().unwrap())
+            .virtual_dns(true),
+    );
+    let _attach = crate::L3Connector::connect_l3(&*nat, client.clone()).unwrap();
+    {
+        let nat = Arc::downgrade(&nat);
+        let client = Arc::downgrade(&client);
+        vpn.on_up(move |link| {
+            if let Some(n) = nat.upgrade() {
+                n.set_outside_addr(IpPrefix::new(IpAddr::V4(link.local), 32));
+            }
+            if let Some(c) = client.upgrade() {
+                c.set_dns(link.dns.iter().map(|&a| IpAddr::V4(a)).collect());
+            }
+        });
+    }
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    assert_eq!(nat.outside_addr(), Some(ASSIGNED));
+
+    let socks = crate::socks::Server::bind(
+        crate::socks::ServerConfig::new("127.0.0.1:0".parse().unwrap()),
+        client.clone(),
+    )
+    .unwrap();
+    socks.spawn().unwrap();
+
+    // SOCKS5, no auth, CONNECT echo.test:7 by name.
+    let mut s = std::net::TcpStream::connect(socks.local_addr()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    let mut m = [0u8; 2];
+    s.read_exact(&mut m).unwrap();
+    assert_eq!(m, [5, 0]);
+    let name = b"echo.test";
+    let mut req = vec![5, 1, 0, 3, name.len() as u8];
+    req.extend_from_slice(name);
+    req.extend_from_slice(&7u16.to_be_bytes());
+    s.write_all(&req).unwrap();
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).unwrap();
+    assert_eq!(rep[1], 0, "SOCKS reply {rep:?}");
+    s.write_all(b"hello through the tunnel").unwrap();
+    let mut got = vec![0u8; 24];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"hello through the tunnel");
+    drop(s);
+
+    socks.close();
+    vpn.disconnect();
+}
+
+/// A DNS answer for a query in IPv4 packet `p` to port 53: `ip` for A,
+/// nothing for anything else.
+#[cfg(all(feature = "vclient", feature = "nat", feature = "socks"))]
+fn dns_answer(p: &[u8], ip: Ipv4Addr) -> Option<Vec<u8>> {
+    let ihl = usize::from(p[0] & 0x0f) * 4;
+    if p[9] != 17 || p.len() < ihl + 8 + 12 {
+        return None;
+    }
+    let udp = &p[ihl..];
+    if u16::from_be_bytes([udp[2], udp[3]]) != 53 {
+        return None;
+    }
+    let q = &udp[8..];
+    // The question ends after the name's zero label and QTYPE/QCLASS.
+    let mut i = 12;
+    while q[i] != 0 {
+        i += 1 + q[i] as usize;
+    }
+    let qend = i + 5;
+    let qtype = u16::from_be_bytes([q[i + 1], q[i + 2]]);
+    let mut r = q[..qend].to_vec();
+    r[2] = 0x81;
+    r[3] = 0x80;
+    r[6..12].copy_from_slice(&[0, u8::from(qtype == 1), 0, 0, 0, 0]);
+    if qtype == 1 {
+        r.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        r.extend_from_slice(&ip.octets());
+    }
+    let (src, dst) = (
+        Ipv4Addr::new(p[16], p[17], p[18], p[19]),
+        Ipv4Addr::new(p[12], p[13], p[14], p[15]),
+    );
+    let sport = u16::from_be_bytes([udp[0], udp[1]]);
+    let u = crate::build::build_udp(src.into(), dst.into(), 53, sport, &r);
+    Some(crate::build::build_ipv4(
+        src,
+        dst,
+        crate::Protocol::UDP,
+        64,
+        &u,
+    ))
+}
+
+/// L2TP inside ESP: the IPsec test responder decrypts what the VPN sends
+/// to UDP 1701 and hands it to the fake LNS, and encrypts the answers.
+#[cfg(feature = "ipsec")]
+#[test]
+fn over_ipsec_l2tp_rides_esp_and_ip_flows() {
+    use crate::ipsec::tests::Responder;
+
+    let ike = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    let natt = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+    for s in [&ike, &natt] {
+        s.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+    }
+    let (ike_addr, natt_addr) = (ike.local_addr().unwrap(), natt.local_addr().unwrap());
+    let resp = Arc::new(Mutex::new(Responder::new(b"loopback psk")));
+    let client_at = Arc::new(Mutex::new(None::<SocketAddr>));
+    let srv = Server::new();
+    srv.reflect();
+    {
+        let (resp, natt, client_at) = (resp.clone(), natt.clone(), client_at.clone());
+        *srv.to_client.lock().unwrap() = Some(Box::new(move |d| {
+            let esp = resp.lock().unwrap().send_udp(1701, 1701, d);
+            if let Some(to) = *client_at.lock().unwrap() {
+                let _ = natt.send_to(&esp, to);
+            }
+        }));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let l2tp_datagrams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let thread = {
+        let (resp, srv, stop, client_at, count) = (
+            resp.clone(),
+            srv.clone(),
+            stop.clone(),
+            client_at.clone(),
+            l2tp_datagrams.clone(),
+        );
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 65536];
+            while !stop.load(Ordering::Relaxed) {
+                for (sock, is_natt) in [(&ike, false), (&natt, true)] {
+                    let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                        continue;
+                    };
+                    let (replies, udp) = {
+                        let mut r = resp.lock().unwrap();
+                        let replies = r.handle(is_natt, &buf[..n]);
+                        (replies, std::mem::take(&mut r.seen.udp))
+                    };
+                    for (to_natt, reply) in replies {
+                        let s = if to_natt { &natt } else { &ike };
+                        let _ = s.send_to(&reply, from);
+                    }
+                    if is_natt {
+                        *client_at.lock().unwrap() = Some(from);
+                    }
+                    for (sport, dport, payload) in udp {
+                        assert_eq!((sport, dport), (1701, 1701));
+                        count.fetch_add(1, Ordering::SeqCst);
+                        srv.input(&payload);
+                    }
+                }
+            }
+        })
+    };
+
+    let mut icfg = crate::ipsec::Config::new(ike_addr, "loopback psk");
+    icfg.natt_port = natt_addr.port();
+    let cfg = VpnConfig::new("127.0.0.1", "alice", "s3cret")
+        .ipsec(icfg)
+        .connect_timeout(Duration::from_secs(20));
+    let vpn = Vpn::new(cfg);
+    let link = vpn.connect(Duration::from_secs(20)).unwrap();
+    assert_eq!(link.local, ASSIGNED);
+    assert_eq!(
+        vpn.ipsec().unwrap().state(),
+        crate::ipsec::State::Established
+    );
+    assert!(l2tp_datagrams.load(Ordering::SeqCst) >= 4);
+
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    vpn.set_handler(Arc::new(move |p| {
+        let _ = tx.lock().unwrap().send(p.as_bytes().to_vec());
+        Ok(())
+    }));
+    let pkt = ipv4_udp(ASSIGNED, Ipv4Addr::new(192, 0, 2, 9), b"over esp");
+    vpn.send(Packet::from_slice(&pkt)).unwrap();
+    let back = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(back.ends_with(b"over esp"));
+
+    vpn.disconnect();
+    assert_eq!(vpn.state(), VpnState::Closed);
+    // The goodbyes went over ESP, then the SAs were deleted.
+    assert!(
+        srv.seen().ends_with(&[msg::CDN, msg::STOPCCN]),
+        "{:?}",
+        srv.seen()
+    );
+    wait_until(Duration::from_secs(5), "IPsec DELETEs", || {
+        resp.lock().unwrap().seen.deletes.len() >= 2
+    });
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+}

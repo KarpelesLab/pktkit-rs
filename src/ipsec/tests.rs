@@ -607,7 +607,7 @@ struct RespQm {
 
 /// What the responder saw, for assertions.
 #[derive(Default, Debug)]
-struct Seen {
+pub(crate) struct Seen {
     natd_remote_ok: bool,
     natd_local_mismatch: bool,
     initial_contact: bool,
@@ -615,8 +615,8 @@ struct Seen {
     qm_ids: Vec<payload::IdPayload>,
     nat_oa: usize,
     encap: Vec<u64>,
-    udp: Vec<(u16, u16, Vec<u8>)>,
-    deletes: Vec<(u8, Vec<Vec<u8>>)>,
+    pub(crate) udp: Vec<(u16, u16, Vec<u8>)>,
+    pub(crate) deletes: Vec<(u8, Vec<Vec<u8>>)>,
     dpd_acks: Vec<u32>,
     dpd_probes: Vec<u32>,
     keepalives: usize,
@@ -626,7 +626,7 @@ struct Seen {
     stale_info: usize,
 }
 
-struct Responder {
+pub(crate) struct Responder {
     psk: Vec<u8>,
     rfc: bool,
     natt_vid: bool,
@@ -656,7 +656,7 @@ struct Responder {
     esp_in: Vec<EspIn>,
     esp_out: Option<EspOut>,
     esp_block: usize,
-    seen: Seen,
+    pub(crate) seen: Seen,
 }
 
 fn natt_frame(mut msg: Vec<u8>) -> Vec<u8> {
@@ -665,7 +665,7 @@ fn natt_frame(mut msg: Vec<u8>) -> Vec<u8> {
 }
 
 impl Responder {
-    fn new(psk: &[u8]) -> Self {
+    pub(crate) fn new(psk: &[u8]) -> Self {
         Responder {
             psk: psk.to_vec(),
             rfc: true,
@@ -710,7 +710,7 @@ impl Responder {
     }
 
     /// Handle one datagram; returns `(to_natt_port, datagram)` replies.
-    fn handle(&mut self, natt: bool, data: &[u8]) -> Vec<(bool, Vec<u8>)> {
+    pub(crate) fn handle(&mut self, natt: bool, data: &[u8]) -> Vec<(bool, Vec<u8>)> {
         if self.silent {
             return vec![];
         }
@@ -1286,7 +1286,7 @@ impl Responder {
         self.seen.udp.push((s, d, p.to_vec()));
     }
 
-    fn send_udp(&mut self, src: u16, dst: u16, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn send_udp(&mut self, src: u16, dst: u16, payload: &[u8]) -> Vec<u8> {
         let udp = udp_datagram(SERVER.ip(), CLIENT_LOCAL, src, dst, payload).unwrap();
         let iv = self.random(self.esp_block);
         self.esp_out

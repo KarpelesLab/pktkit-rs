@@ -51,8 +51,9 @@ mod keys;
 mod payload;
 mod session;
 
+// The L2TP VPN's tests run L2TP over the responder here.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(not(target_family = "wasm"))]
 pub use client::Client;
