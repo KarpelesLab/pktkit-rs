@@ -15,16 +15,17 @@
 //!
 //! [[service]]
 //! name = "web"
-//! type = "tcp-forward"    # host 127.0.0.1:8080 -> 10.0.2.2:80, via client
+//! type = "tcp-forward"    # host 127.0.0.1:8080 -> client -> slirp -> host 127.0.0.1:8000
 //! listen = "127.0.0.1:8080"
 //! via = "client"
-//! target = "10.0.2.2:80"
+//! target = "127.0.0.1:8000"
 //! ```
 //!
-//! [`Spec::parse`] checks the whole file before anything is built: unknown
-//! keys (with a "did you mean"), values of the wrong kind, references to
-//! devices that do not exist, and links between layers that cannot meet
-//! are all errors carrying the line and column at fault. An L3 device that
+//! [`Spec::parse`] (or [`Spec::from_file`]) checks the whole file before
+//! anything is built: unknown keys (with a "did you mean"), values of the
+//! wrong kind, references to devices that do not exist, and links between
+//! layers that cannot meet are all errors carrying the line and column at
+//! fault. An L3 device that
 //! connects to an L2 one gets an `l2adapter` in between implicitly.
 //!
 //! `Spec::build` then builds the devices (dependencies first), wires the
@@ -33,7 +34,8 @@
 //! does.
 //!
 //! Passwords and keys may be given inline, or as `{ file = "path" }` or
-//! `{ env = "VAR" }`, read only when the topology is built; nothing prints
+//! `{ env = "VAR" }`, read only when the topology is built (relative paths
+//! against the spec file's directory, or [`Spec::set_dir`]); nothing prints
 //! their values. [`Spec::warnings`] reports secrets that cannot be read yet
 //! and, on unix, secrets that other users can read.
 //!

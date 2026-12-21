@@ -65,7 +65,7 @@ has no dependencies.
 | Feature      | What you get                                                                  |
 | ------------ | ------------------------------------------------------------------------------ |
 | `l2adapter`  | ARP, NDP, gateway routing, `L2Adapter` bridging an L3 device onto an L2 net   |
-| `dhcp`       | DHCP client codec + `DHCPServer` (DISCOVER/OFFER/REQUEST/ACK/…)               |
+| `dhcp`       | DHCP client and server (`dhcp::Client`, `dhcp::Server`)                       |
 | `qemu`       | QEMU userspace network socket protocol (listener + dialer)                    |
 | `pcap`       | Mirror a device's traffic to a `.pcap` file (`TapL2` / `TapL3`)              |
 | `impair`     | Delay, jitter, loss, duplication, corruption, rate limits, ECN marking      |

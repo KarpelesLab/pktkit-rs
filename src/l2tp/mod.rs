@@ -10,7 +10,11 @@
 //! The client does not own a socket. It sends through a [`Transport`] and
 //! is fed received datagrams through [`Client::input`], so the same client
 //! runs over a plain UDP socket (`UdpTransport`, or the
-//! `Client::connect_udp` shortcut) or inside an IPsec ESP channel.
+//! `Client::connect_udp` shortcut, to port 1701 by default) or inside an
+//! IPsec ESP channel (`IpsecTransport`, with the `ipsec` and `ppp`
+//! features), where it must send from port 1701 because the SA's traffic
+//! selectors name that port. `UdpTransport` follows an LNS that answers
+//! from a port other than the one it was sent to, as RFC 2661 allows.
 //!
 //! PPP itself is the caller's: [`Client::send_ppp`] carries a frame to the
 //! LNS and [`Client::set_ppp_handler`] receives them.

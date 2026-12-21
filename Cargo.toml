@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 authors = ["Karpeles Lab Inc."]
 license = "MIT"
-description = "Zero-copy L2/L3 packet handling toolkit. Frames, packets, hubs, adapters, NAT, virtual TCP/IP, WireGuard, OpenVPN, QEMU networking, TUN/TAP, AF_XDP — all gated behind opt-in cargo features."
+description = "Zero-copy L2/L3 packet handling toolkit. Frames, packets, hubs, adapters, NAT, virtual TCP/IP, WireGuard, OpenVPN, L2TP/IPsec, SOCKS, QEMU networking, TUN/TAP, AF_XDP, and TOML topology files run by a CLI — all gated behind opt-in cargo features."
 repository = "https://github.com/KarpelesLab/pktkit-rs"
 documentation = "https://docs.rs/pktkit"
 readme = "README.md"
@@ -24,8 +24,8 @@ default = []
 # Bridging an L3 device onto an L2 network (ARP, NDP, gateway routing).
 l2adapter = []
 
-# DHCP client codec + DHCPServer. The client is also used by l2adapter
-# when StartDHCP() is called.
+# DHCP client and server (`dhcp::Client`, `dhcp::Server`). The client is
+# also what `L2Adapter::start_dhcp` runs.
 dhcp = []
 
 # Link impairment: delay, jitter, loss, duplication, corruption, rate limits.
@@ -163,7 +163,8 @@ ipsec = [
 # dependent -- it is not covered by semver.
 fuzzing = []
 
-# Convenience: enable everything (matches the Go upstream featureset).
+# Convenience: enable everything except `fuzzing` (the Go upstream's
+# featureset, plus what was added here).
 full = [
     "l2adapter",
     "dhcp",

@@ -20,6 +20,17 @@
 //! agreed to ACFC, then the Protocol field (one octet if it agreed to PFC).
 //! Received frames are accepted in any of those forms.
 //!
+//! [`Ppp::on_up`] fires each time IPCP opens and [`Ppp::on_down`] each time
+//! it closes; [`Ppp::on_finished`] when the link as a whole has ended, which
+//! is the transport's cue to go. They differ because a peer may terminate
+//! IPCP alone, to renumber us, say: LCP stays up and IPCP negotiates again.
+//!
+//! Only IPv4 is carried. IPV6CP, CCP and other protocols the peer offers
+//! are declined with Protocol-Reject, so there is no MPPE encryption: L2TP
+//! under IPsec does not need it. [`mschap`] still has the RFC 3079 MPPE key
+//! derivation, with the direction of each key fixed by an explicit
+//! [`mschap::Role`].
+//!
 //! Restart timers and LCP keepalives run on a background thread, except on
 //! `wasm32` targets, which have none: there, call [`Ppp::tick`] a few times a
 //! second.

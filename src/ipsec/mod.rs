@@ -9,7 +9,9 @@
 //! peers, so like strongSwan's `encap=yes` we send a NAT-D hash for our own
 //! side that cannot match: the server then sees a NAT whether there is one or
 //! not, and both sides float to port 4500 after the NAT-D exchange
-//! (RFC 3947).
+//! (RFC 3947). Servers that only speak the pre-RFC drafts are recognised by
+//! their vendor IDs; with them the draft payload numbers and encapsulation
+//! mode 61444 are used instead of the RFC's mode 4.
 //!
 //! # Pieces
 //!
@@ -20,12 +22,20 @@
 //!   servers offer; it is weak, so it is accepted only with
 //!   [`Config::allow_modp1024`].
 //! - Phase 2: Quick Mode for ESP in UDP-encapsulated transport mode, with
-//!   traffic selectors for UDP between us and the server's L2TP port
-//!   (1701 by default), NAT-OA payloads, optional PFS, rekeying before the SA
-//!   expires, and answering a rekey the server starts itself.
+//!   traffic selectors for UDP from our port 1701 to the server's
+//!   ([`Config::local_protected_port`], [`Config::protected_port`]): L2TP
+//!   servers expect a client to use 1701 too, so the L2TP layer sends from
+//!   it. NAT-OA payloads, optional PFS, rekeying before the SA expires, and
+//!   answering a rekey the server starts itself.
 //! - ESP (RFC 4303) in UDP (RFC 3948): AES-CBC or 3DES with HMAC-SHA1-96 or
 //!   HMAC-SHA2-256-128 (RFC 4868), a 128-packet anti-replay window, NAT
 //!   keepalives, and the non-ESP marker for IKE on port 4500.
+//! - The UDP header inside ESP carries checksum 0 over IPv4, as RFC 3948
+//!   §3.1.2 allows: its pseudo-header holds the outer addresses a NAT
+//!   rewrites, so the receiver could not verify a real one without NAT-OA
+//!   fix-ups, and the ESP ICV already covers every byte. Over IPv6, where 0
+//!   is not allowed, it is computed. Inbound checksums are not verified, for
+//!   the same reason.
 //! - Liveness: Dead Peer Detection (RFC 3706) and Informational DELETE.
 //!
 //! [`Session`] is the whole protocol as a sans-I/O state machine: feed it

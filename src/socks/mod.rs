@@ -10,9 +10,10 @@
 connections through a [`Dialer`]. Hand it a `vclient::Client` (with the
 `vclient` feature on) and local applications reach a virtual network as if
 it were theirs: CONNECT dials over virtual TCP, UDP ASSOCIATE relays over
-virtual UDP, and hostnames resolve on the virtual side so no query leaks to
-the host's DNS. [`HostDialer`] dials with the host's own sockets instead,
-which makes a plain SOCKS server.
+virtual UDP, and hostnames resolve through the client (unless
+[`ServerConfig::resolve_on_host`] is set), so with `virtual_dns` on the
+client no query leaks to the host's DNS. [`HostDialer`] dials with the
+host's own sockets instead, which makes a plain SOCKS server.
 
 Supported:
 
