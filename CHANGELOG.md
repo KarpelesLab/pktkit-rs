@@ -20,6 +20,14 @@ semantic versioning once it reaches 1.0.
 - `vclient::Client` implements `socks::Dialer` when `vclient` is enabled
   alongside `socks`; `socks::HostDialer` dials with host sockets.
 
+### Added — L2TP
+
+- `l2tp` feature: an L2TPv2 (RFC 2661) LAC client. Reliable control
+  channel, one incoming call carrying PPP frames, HELLO keepalives, CDN and
+  StopCCN teardown, optional data sequencing, tunnel authentication and
+  hidden AVPs. Runs over any datagram `Transport`; `UdpTransport` follows an
+  LNS that answers from a new port.
+
 ## [0.1.14](https://github.com/KarpelesLab/pktkit-rs/compare/v0.1.13...v0.1.14) - 2026-12-13
 
 ### Other

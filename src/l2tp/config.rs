@@ -107,6 +107,20 @@ impl Config {
         self
     }
 
+    /// Set the Called Number AVP.
+    #[must_use]
+    pub fn called_number(mut self, number: impl Into<String>) -> Self {
+        self.called_number = Some(number.into());
+        self
+    }
+
+    /// Set the Calling Number AVP.
+    #[must_use]
+    pub fn calling_number(mut self, number: impl Into<String>) -> Self {
+        self.calling_number = Some(number.into());
+        self
+    }
+
     /// The secret, if non-empty: an empty one cannot authenticate anything.
     pub(crate) fn secret_bytes(&self) -> Option<&[u8]> {
         self.secret.as_deref().filter(|s| !s.is_empty())
@@ -128,8 +142,6 @@ setters! {
         set framing_type: u32;
         set bearer_type: u32;
         set connect_speed: u32;
-        some called_number: String;
-        some calling_number: String;
         set data_sequencing: bool;
         set data_length: bool;
         some local_addr: SocketAddr;

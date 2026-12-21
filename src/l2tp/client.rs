@@ -91,6 +91,10 @@ type DownHandler = Arc<dyn Fn(&DownReason) + Send + Sync>;
 struct Inner {
     cfg: Config,
     state: State,
+    /// What callers see: `state` once the messages that went with the
+    /// change are sent. Otherwise a caller seeing `Established` could get
+    /// a PPP frame to the LNS ahead of our ICCN, and have it dropped.
+    published: State,
     local_tunnel: u16,
     peer_tunnel: u16,
     local_session: u16,
@@ -187,6 +191,7 @@ impl Client {
             inner: Mutex::new(Inner {
                 cfg,
                 state: State::Idle,
+                published: State::Idle,
                 // Random IDs keep a restarted client from being mistaken
                 // for its predecessor by an LNS still holding old state.
                 local_tunnel: nonzero_u16(),
@@ -240,7 +245,6 @@ impl Client {
             g.send_sccrq(now, &mut fx);
             g.state = State::WaitTunnel;
         }
-        self.state_cv.notify_all();
         self.apply(fx);
         Ok(())
     }
@@ -255,7 +259,7 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let mut g = self.lock();
         loop {
-            match g.state {
+            match g.published {
                 State::Established => return Ok(()),
                 State::Closing | State::Closed => {
                     return Err(g
@@ -299,8 +303,11 @@ impl Client {
     }
 
     /// Current state.
+    // The published state, not the internal one, is deliberate: see
+    // `Inner::published`.
+    #[allow(clippy::misnamed_getters)]
     pub fn state(&self) -> State {
-        self.lock().state
+        self.lock().published
     }
 
     /// Why the client went down, once it has.
@@ -329,7 +336,7 @@ impl Client {
     pub fn send_ppp(&self, frame: &[u8]) -> Result<()> {
         let dgram = {
             let mut g = self.lock();
-            if g.state != State::Established {
+            if g.state != State::Established || g.published != State::Established {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "l2tp session not established",
@@ -356,15 +363,7 @@ impl Client {
         };
         if hdr.control {
             let mut fx = Effects::default();
-            let changed = {
-                let mut g = self.lock();
-                let before = g.state;
-                g.on_control(hdr, body, now, &mut fx);
-                before != g.state
-            };
-            if changed {
-                self.state_cv.notify_all();
-            }
+            self.lock().on_control(hdr, body, now, &mut fx);
             self.apply(fx);
         } else {
             let deliver = {
@@ -395,16 +394,12 @@ impl Client {
     /// still arise.
     pub(crate) fn tick_at(&self, now: Instant) -> (bool, Option<Instant>) {
         let mut fx = Effects::default();
-        let (changed, alive, next) = {
+        let (alive, next) = {
             let mut g = self.lock();
-            let before = g.state;
             g.on_tick(now, &mut fx);
             let alive = !(g.state == State::Closed && g.rel.idle()) && g.state != State::Idle;
-            (before != g.state, alive, g.next_deadline())
+            (alive, g.next_deadline())
         };
-        if changed {
-            self.state_cv.notify_all();
-        }
         self.apply(fx);
         (alive, next)
     }
@@ -433,7 +428,6 @@ impl Client {
                 ),
             }
         }
-        self.state_cv.notify_all();
         self.apply(fx);
         Ok(())
     }
@@ -442,6 +436,13 @@ impl Client {
         for d in &fx.out {
             // A lost send is the retransmission timer's problem.
             let _ = self.transport.send(d);
+        }
+        {
+            let mut g = self.lock();
+            if g.published != g.state {
+                g.published = g.state;
+                self.state_cv.notify_all();
+            }
         }
         if fx.wake {
             let (m, cv) = &*self.timer;

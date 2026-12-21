@@ -112,7 +112,7 @@ impl UdpTransport {
 
     /// Whether a datagram from `from` is the LNS's, locking onto its
     /// address on the first reply.
-    fn accept_from(&self, from: SocketAddr) -> bool {
+    pub(crate) fn accept_from(&self, from: SocketAddr) -> bool {
         let mut peer = self.peer.lock().unwrap_or_else(|e| e.into_inner());
         if self.locked.load(Ordering::Relaxed) {
             return from == *peer;
