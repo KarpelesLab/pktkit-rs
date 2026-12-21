@@ -14,7 +14,7 @@ const FORWARD: &[Field] = &[
     Field::req(
         "to",
         Kind::SocketAddr,
-        "inside host and port, on the `inside` port's network",
+        "inside host and port: a device joined to the NAT, or a host on `nat.inside`",
     ),
 ];
 
@@ -30,10 +30,15 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
             Kind::Prefix,
             "inside address and network, e.g. \"192.168.1.1/24\"",
         ),
-        Field::req(
+        Field::opt(
             "outside",
             Kind::Prefix,
-            "outside address and network, e.g. \"10.0.2.15/24\"",
+            "outside address and network, e.g. \"10.0.2.15/24\" (or `outside_from`)",
+        ),
+        Field::opt(
+            "outside_from",
+            Kind::Ref(Want::Type("l2tp")),
+            "take the outside address from this VPN device each time it comes up",
         ),
         Field::opt(
             "connect",
@@ -67,8 +72,23 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
 };
 
 fn check(f: &Fields) -> crate::Result<()> {
+    match (f.has("outside"), f.has("outside_from")) {
+        (true, true) => {
+            return Err(error_at(
+                f.pos_of("outside_from"),
+                "give `outside` or `outside_from`, not both",
+            ));
+        }
+        (false, false) => {
+            return Err(error_at(
+                f.pos,
+                "a nat needs an `outside` address, or `outside_from` naming the VPN that assigns it",
+            ));
+        }
+        _ => {}
+    }
     for key in ["inside", "outside"] {
-        if !f.prefix(key).expect("required").is_v4() {
+        if f.prefix(key).is_some_and(|p| !p.is_v4()) {
             return Err(error_at(f.pos_of(key), format!("`{key}` must be IPv4")));
         }
     }
@@ -92,10 +112,14 @@ fn build(
     use crate::spec::schema::Val;
     use std::net::SocketAddr;
     use std::sync::Arc;
-    let nat = Nat::new(
-        f.prefix("inside").expect("required"),
-        f.prefix("outside").expect("required"),
-    );
+    // Unspecified until the VPN comes up: the NAT sends nothing until then.
+    let outside = f
+        .prefix("outside")
+        .unwrap_or_else(|| "0.0.0.0/32".parse().expect("valid prefix"));
+    let nat = Nat::new(f.prefix("inside").expect("required"), outside);
+    if let Some(ep) = f.endpoint("outside_from") {
+        follow_vpn(ctx, ep, &nat)?;
+    }
     if f.bool("defrag") == Some(true) {
         nat.enable_defrag();
     }
@@ -120,7 +144,9 @@ fn build(
         let SocketAddr::V4(to) = fwd.socket_addr("to").expect("required") else {
             unreachable!("checked IPv4")
         };
-        nat.add_port_forward(PortForward::new(proto, port, *to.ip(), to.port()))
+        // By address: the host may be a device joining the NAT by name, in
+        // a namespace that exists only once the links are wired.
+        nat.add_port_forward_by_addr(PortForward::new(proto, port, *to.ip(), to.port()))
             .map_err(|e| error_at(fwd.pos, e))?;
         ctx.log(&format!(
             "forwarding {} port {port} to {to}",
@@ -130,4 +156,37 @@ fn build(
     Ok(Built::new(nat.clone(), Node::L3Hub(nat.clone()))
         .port("inside", Node::L3(nat.inside()))
         .port("outside", Node::L3(nat.outside())))
+}
+
+/// Keep the NAT's outside address on the one the VPN's IPCP assigns.
+#[cfg(all(feature = "l2tp", feature = "ppp", not(target_family = "wasm")))]
+fn follow_vpn(
+    ctx: &mut crate::spec::build::Ctx<'_>,
+    ep: &crate::spec::schema::Endpoint,
+    nat: &std::sync::Arc<crate::nat::Nat>,
+) -> crate::Result<()> {
+    use std::net::IpAddr;
+    let vpn: std::sync::Arc<crate::l2tp::Vpn> = ctx.object(ep)?;
+    let nat = std::sync::Arc::downgrade(nat);
+    vpn.on_up(move |link| {
+        if let Some(n) = nat.upgrade() {
+            n.set_outside_addr(crate::IpPrefix::new(IpAddr::V4(link.local), 32));
+        }
+    });
+    ctx.log(&format!("outside address from {ep}"));
+    Ok(())
+}
+
+#[cfg(all(
+    not(all(feature = "l2tp", feature = "ppp")),
+    not(target_family = "wasm")
+))]
+fn follow_vpn(
+    _: &mut crate::spec::build::Ctx<'_>,
+    ep: &crate::spec::schema::Endpoint,
+    _: &std::sync::Arc<crate::nat::Nat>,
+) -> crate::Result<()> {
+    // Validation only lets `outside_from` name an `l2tp` device, which
+    // this build cannot have.
+    Err(error_at(ep.pos, "`outside_from` needs an `l2tp` device"))
 }

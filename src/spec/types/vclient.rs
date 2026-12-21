@@ -22,6 +22,11 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
         ),
         Field::opt("dns", Kind::List(&Kind::Ip), "DNS servers for name lookups"),
         Field::opt(
+            "dns_from",
+            Kind::Ref(Want::Type("l2tp")),
+            "use the DNS servers this VPN device is assigned (implies `virtual_dns`)",
+        ),
+        Field::opt(
             "virtual_dns",
             Kind::Bool,
             "send DNS over the virtual network rather than the host's sockets",
@@ -63,14 +68,17 @@ fn check(f: &Fields) -> crate::Result<()> {
 
 #[cfg(not(target_family = "wasm"))]
 fn build(
-    _: &mut crate::spec::build::Ctx<'_>,
+    ctx: &mut crate::spec::build::Ctx<'_>,
     f: &Fields,
 ) -> crate::Result<crate::spec::build::Built> {
     use crate::spec::build::{Built, Node};
     use crate::vclient::{Client, ClientConfig};
+    // Servers a VPN hands out are on its far side: asking them through the
+    // host's sockets would fail, or leak the query.
+    let virtual_dns = f.bool("virtual_dns").unwrap_or(f.has("dns_from"));
     let mut cfg = ClientConfig::default()
         .dns(f.ips("dns"))
-        .virtual_dns(f.bool("virtual_dns").unwrap_or(false));
+        .virtual_dns(virtual_dns);
     if let Some(p) = f.prefix("address") {
         cfg = cfg.prefix(p);
     }
@@ -81,7 +89,42 @@ fn build(
         cfg = cfg.mtu(m as u32);
     }
     let client = Client::new(cfg);
+    if let Some(ep) = f.endpoint("dns_from") {
+        dns_from(ctx, ep, &client)?;
+    }
     let mut built = Built::new(client.clone(), Node::L3(client));
     built.hint = super::adapter_hint(f);
     Ok(built)
+}
+
+/// Keep the client's DNS servers on those the VPN's IPCP assigns.
+#[cfg(all(feature = "l2tp", feature = "ppp", not(target_family = "wasm")))]
+fn dns_from(
+    ctx: &mut crate::spec::build::Ctx<'_>,
+    ep: &crate::spec::schema::Endpoint,
+    client: &std::sync::Arc<crate::vclient::Client>,
+) -> crate::Result<()> {
+    let vpn: std::sync::Arc<crate::l2tp::Vpn> = ctx.object(ep)?;
+    let client = std::sync::Arc::downgrade(client);
+    vpn.on_up(move |link| {
+        if let (Some(c), false) = (client.upgrade(), link.dns.is_empty()) {
+            c.set_dns(link.dns.iter().map(|&a| a.into()).collect());
+        }
+    });
+    ctx.log(&format!("DNS servers from {ep}"));
+    Ok(())
+}
+
+#[cfg(all(
+    not(all(feature = "l2tp", feature = "ppp")),
+    not(target_family = "wasm")
+))]
+fn dns_from(
+    _: &mut crate::spec::build::Ctx<'_>,
+    ep: &crate::spec::schema::Endpoint,
+    _: &std::sync::Arc<crate::vclient::Client>,
+) -> crate::Result<()> {
+    // Validation only lets `dns_from` name an `l2tp` device, which this
+    // build cannot have.
+    Err(error_at(ep.pos, "`dns_from` needs an `l2tp` device"))
 }

@@ -35,6 +35,8 @@ mod impair;
 #[cfg(feature = "l2adapter")]
 mod l2adapter;
 mod l2hub;
+#[cfg(all(feature = "l2tp", feature = "ppp"))]
+mod l2tp;
 mod l3hub;
 #[cfg(feature = "nat")]
 mod nat;
@@ -44,6 +46,8 @@ mod pcap;
 mod qemu;
 #[cfg(feature = "slirp")]
 mod slirp;
+#[cfg(all(feature = "socks", feature = "vclient"))]
+mod socks5;
 #[cfg(feature = "vclient")]
 mod tcp_forward;
 #[cfg(feature = "tuntap")]
@@ -176,6 +180,10 @@ pub(crate) static REGISTRY: &[&TypeInfo] = &[
     &impair::TYPE,
     #[cfg(feature = "vclient")]
     &tcp_forward::TYPE,
+    #[cfg(all(feature = "l2tp", feature = "ppp"))]
+    &l2tp::TYPE,
+    #[cfg(all(feature = "socks", feature = "vclient"))]
+    &socks5::TYPE,
 ];
 
 /// Every type name there is, with the cargo feature that provides it, so
@@ -195,6 +203,9 @@ pub(crate) const KNOWN: &[(&str, &str)] = &[
     ("dhcp", "dhcp"),
     ("impair", "impair"),
     ("tcp-forward", "vclient"),
+    ("l2tp", "l2tp-vpn"),
+    // Both are needed; naming the pair reads fine in the message.
+    ("socks5", "socks` and `vclient"),
 ];
 
 pub(crate) fn lookup(name: &str, section: Section) -> Option<&'static TypeInfo> {

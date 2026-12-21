@@ -70,9 +70,9 @@ pub(crate) enum Kind {
     /// One of a fixed set of strings.
     Choice(&'static [&'static str]),
     List(&'static Kind),
-    /// An inline or `[device.key]` table with its own keys. No type uses
-    /// one yet; option groups (an `ipsec = { ... }` block) are what it is for.
-    #[allow(dead_code)]
+    /// An inline or `[device.key]` table with its own keys: an option
+    /// group, such as `l2tp`'s `ipsec = { ... }`.
+    #[allow(dead_code)] // only built with the types that have one
     Table(&'static [Field]),
     /// An array of tables, `[[device.key]]` or `[{...}, {...}]`.
     Tables(&'static [Field]),

@@ -30,7 +30,7 @@ mod reliable;
 #[cfg(not(target_family = "wasm"))]
 mod udp;
 #[cfg(all(feature = "ppp", not(target_family = "wasm")))]
-mod vpn;
+pub(crate) mod vpn;
 mod wire;
 
 pub use client::{Client, DownReason, State};

@@ -1,38 +1,12 @@
-//! An L2TP/IPsec (or plain L2TP) VPN client as one L3 device.
-//!
-//! [`Vpn`] stacks the three layers a VPN client needs: IPsec (optional),
-//! the L2TP tunnel and session, and PPP. It runs them on a background
-//! thread, brings them back up after a failure with exponential backoff,
-//! and implements [`L3Device`] over the PPP link, so it plugs into a NAT,
-//! a hub or a `vclient` like any other device. The device object stays the
-//! same across reconnections; only the address IPCP assigns may change
-//! (see [`Vpn::on_up`]).
-//!
-//! ```no_run
-//! use pktkit::l2tp::{Vpn, VpnConfig};
-//! use std::time::Duration;
-//! # fn main() -> std::io::Result<()> {
-//! let cfg = VpnConfig::new("vpn.example.com", "alice", "password")
-//!     .psk("shared secret"); // without a PSK: plain L2TP over UDP
-//! let vpn = Vpn::new(cfg);
-//! vpn.on_up(|link| println!("up: {} (DNS {:?})", link.local, link.dns));
-//! let link = vpn.connect(Duration::from_secs(30))?;
-//! // ... connect `vpn` to the rest of the network ...
-//! vpn.disconnect();
-//! # Ok(()) }
-//! ```
-//!
-//! Tear-down runs both ways. When PPP ends (the server terminated it,
-//! authentication failed, keepalives went unanswered) the L2TP tunnel is
-//! closed and then the IPsec SA deleted; when IPsec or L2TP goes down, PPP
-//! is told its lower layer is gone. Either way the next attempt starts
-//! afresh from IPsec.
+//! The L2TP/IPsec VPN client: IPsec, L2TP and PPP as one L3 device. The
+//! documentation is on [`Vpn`]; this module is private.
 
 #[cfg(feature = "ipsec")]
 mod transport;
 
+// The spec builder's tests reuse the fake server.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(feature = "ipsec")]
 pub use transport::IpsecTransport;
@@ -52,8 +26,8 @@ use crate::{DeviceStats, IpPrefix, Packet, Result};
 /// Configuration of a [`Vpn`].
 ///
 /// [`VpnConfig::new`] takes the server and the PPP credentials; the rest
-/// has defaults. Without a [`psk`](Self::psk) (or an
-/// [`ipsec`](Self::ipsec) configuration) L2TP runs over plain UDP.
+/// has defaults. Without an IPsec configuration (`psk`, `ipsec`: the
+/// `ipsec` feature) L2TP runs over plain UDP.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct VpnConfig {
@@ -193,11 +167,40 @@ struct Ctl {
     failures: u64,
 }
 
-/// An L2TP/IPsec VPN client. See the [module docs](self).
+/// An L2TP/IPsec (or plain L2TP) VPN client as one L3 device.
 ///
-/// The background thread [`start`](Self::start) runs holds the VPN alive
-/// until [`disconnect`](Self::disconnect): dropping the last `Arc` elsewhere does not
-/// stop it.
+/// It stacks the three layers a VPN client needs: IPsec (with the `ipsec`
+/// feature, when a PSK is configured), the L2TP tunnel and session, and
+/// PPP. It runs them on a background thread, brings them back up after a
+/// failure with exponential backoff, and implements [`L3Device`] over the
+/// PPP link, so it plugs into a NAT, a hub or a `vclient` like any other
+/// device. The device stays the same object across reconnections; only
+/// the address IPCP assigns may change (see [`on_up`](Self::on_up)).
+///
+/// ```no_run
+/// use pktkit::l2tp::{Vpn, VpnConfig};
+/// use std::time::Duration;
+/// # fn main() -> std::io::Result<()> {
+/// // With the `ipsec` feature, `.psk("...")` runs L2TP over IPsec;
+/// // without a PSK it is plain L2TP over UDP.
+/// let cfg = VpnConfig::new("vpn.example.com", "alice", "password");
+/// let vpn = Vpn::new(cfg);
+/// vpn.on_up(|link| println!("up: {} (DNS {:?})", link.local, link.dns));
+/// let link = vpn.connect(Duration::from_secs(30))?;
+/// // ... connect `vpn` to the rest of the network ...
+/// vpn.disconnect();
+/// # Ok(()) }
+/// ```
+///
+/// Tear-down runs both ways. When PPP ends (the server terminated it,
+/// authentication failed, keepalives went unanswered) the L2TP tunnel is
+/// closed and then the IPsec SA deleted; when IPsec or L2TP goes down, PPP
+/// is told its lower layer is gone. Either way the next attempt starts
+/// afresh from IPsec.
+///
+/// The background thread [`start`](Self::start) runs keeps the VPN alive
+/// until [`disconnect`](Self::disconnect): dropping the last `Arc`
+/// elsewhere does not stop it.
 pub struct Vpn {
     cfg: VpnConfig,
     ppp: Arc<Ppp>,

@@ -1,0 +1,89 @@
+# A virtual LAN whose way to the internet is a remote L2TP/IPsec VPN, with a
+# SOCKS5 proxy on a host port as the way in. Runs unprivileged:
+#
+#   pktkit run -v examples/topology/l2tp-socks.toml
+#   curl --socks5-hostname 127.0.0.1:1080 https://example.com/
+#
+# Names asked of the proxy resolve through the tunnel, with the DNS servers
+# the VPN assigns. QEMU VMs can join the same LAN (DHCP hands out addresses):
+#
+#   qemu-system-x86_64 ... -netdev socket,id=n0,connect=127.0.0.1:10000 \
+#                          -device virtio-net-pci,netdev=n0
+#
+# The server, key and credentials below are placeholders: use your own.
+# Leave out `psk` (and the `ipsec` table) for plain L2TP without IPsec.
+
+[[device]]
+name = "vpn"
+type = "l2tp"
+server = "vpn.example.com"
+psk = "ipsec-pre-shared-key"
+username = "alice"
+password = "correct horse battery staple"
+reconnect_max = "2m"         # back off up to this long between attempts
+
+[device.ipsec]               # optional; the defaults suit current servers
+ike = ["aes256-sha256", "aes128-sha256", "aes128-sha1", "3des-sha1"]
+esp = ["aes256-sha256", "aes128-sha1", "3des-sha1"]
+dh = ["modp2048"]
+
+# The NAT's outside is the VPN link, with whatever address the server
+# assigns, picked up again on every reconnect.
+[[device]]
+name = "nat"
+type = "nat"
+inside = "192.168.77.1/24"
+outside_from = "vpn"
+connect = "vpn"
+
+[[device.port_forward]]      # reachable by the VPN's other clients, if it allows
+proto = "tcp"
+port = 2222
+to = "192.168.77.100:22"     # the first DHCP lease: a VM's ssh
+
+# The host the proxy dials from. It joins the NAT's inside by name, in a
+# namespace of its own.
+[[device]]
+name = "proxy-host"
+type = "vclient"
+address = "192.168.77.2/24"
+mtu = 1400                   # PPP over L2TP over ESP leaves less than 1500
+dns_from = "vpn"             # the VPN's DNS servers, asked through the tunnel
+connect = "nat"
+
+# A LAN for VMs on the NAT's shared inside interface.
+[[device]]
+name = "lan"
+type = "l2hub"
+
+[[device]]
+name = "router"
+type = "l2adapter"
+wrap = "nat.inside"
+mac = "02:00:00:00:77:01"
+connect = "lan"
+
+[[device]]
+name = "dhcpd"
+type = "dhcp"
+address = "192.168.77.1/24"
+range_start = "192.168.77.100"
+range_end = "192.168.77.199"
+router = "192.168.77.1"
+dns = ["1.1.1.1"]            # reached through the tunnel like everything else
+connect = "lan"
+
+[[device]]
+name = "vms"
+type = "qemu"
+listen = "127.0.0.1:10000"
+connect = "lan"
+
+[[service]]
+name = "socks"
+type = "socks5"
+listen = "127.0.0.1:1080"
+via = "proxy-host"
+# [[service.users]]          # uncomment to require a login
+# username = "me"
+# password = "pass"

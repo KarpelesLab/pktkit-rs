@@ -285,7 +285,7 @@ type Sink = Box<dyn Fn(&[u8]) + Send + Sync>;
 
 /// The fake server's state and its two outputs: datagrams to the client,
 /// and IP packets to whatever stands behind the PPP peer.
-struct Server {
+pub(crate) struct Server {
     lns: Mutex<Lns>,
     to_client: Mutex<Option<Sink>>,
     ip_out: Mutex<Option<Sink>>,
@@ -331,7 +331,7 @@ impl Server {
         self.send_client(&[d]);
     }
 
-    fn seen(&self) -> Vec<u16> {
+    pub(crate) fn seen(&self) -> Vec<u16> {
         self.lns.lock().unwrap().seen.clone()
     }
 
@@ -354,9 +354,9 @@ impl Server {
 }
 
 /// The server on a loopback UDP socket, served by a thread until dropped.
-struct UdpServer {
-    server: Arc<Server>,
-    addr: SocketAddr,
+pub(crate) struct UdpServer {
+    pub(crate) server: Arc<Server>,
+    pub(crate) addr: SocketAddr,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -579,20 +579,14 @@ fn config_debug_hides_secrets() {
     assert!(s.contains("vpn.example.com"));
 }
 
-/// The whole scenario: a SOCKS5 client on the host reaches a TCP echo
-/// server on the far side of the tunnel, through a vclient, a NAT whose
-/// outside address IPCP assigned, and the VPN; the name it asks for
-/// resolves through the tunnel with the DNS servers IPCP gave.
+/// The far end for the scenario tests: behind the fake server, a host at
+/// 198.51.100.10 running a TCP echo on port 7, and DNS answering any A
+/// query with it. Served on loopback UDP.
 #[cfg(all(feature = "vclient", feature = "nat", feature = "socks"))]
-#[test]
-fn socks5_through_vclient_nat_and_vpn_reaches_the_far_side() {
-    use crate::nat::Nat;
+pub(crate) fn echo_far_end() -> UdpServer {
     use crate::vclient::{Client as VClient, ClientConfig};
-    use std::io::{Read, Write};
 
     const FAR: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
-
-    // The far end: a TCP echo server, and DNS answered for it.
     let far = VClient::new(ClientConfig::default().prefix("198.51.100.10/24".parse().unwrap()));
     let listener = far.listen_tcp(7).unwrap();
     std::thread::spawn(move || {
@@ -609,28 +603,62 @@ fn socks5_through_vclient_nat_and_vpn_reaches_the_far_side() {
         }
     });
     let srv = Server::new();
-    {
-        let far2 = far.clone();
-        let w = Arc::downgrade(&srv);
-        *srv.ip_out.lock().unwrap() = Some(Box::new(move |p| {
-            if let Some(answer) = dns_answer(p, FAR) {
-                if let Some(s) = w.upgrade() {
-                    s.inject_ip(&answer);
-                }
-                return;
-            }
-            let _ = far2.send(Packet::from_slice(p));
-        }));
-        let w = Arc::downgrade(&srv);
-        far.set_handler(Arc::new(move |p| {
+    let w = Arc::downgrade(&srv);
+    let far2 = far.clone();
+    *srv.ip_out.lock().unwrap() = Some(Box::new(move |p| {
+        if let Some(answer) = dns_answer(p, FAR) {
             if let Some(s) = w.upgrade() {
-                s.inject_ip(p.as_bytes());
+                s.inject_ip(&answer);
             }
-            Ok(())
-        }));
-    }
-    let udp = UdpServer::start(srv.clone());
+            return;
+        }
+        let _ = far2.send(Packet::from_slice(p));
+    }));
+    let w = Arc::downgrade(&srv);
+    far.set_handler(Arc::new(move |p| {
+        if let Some(s) = w.upgrade() {
+            s.inject_ip(p.as_bytes());
+        }
+        Ok(())
+    }));
+    UdpServer::start(srv)
+}
 
+/// Through the SOCKS5 proxy at `proxy`, without a login, CONNECT to
+/// `name` port 7 by name and echo a message; returns what came back.
+#[cfg(all(feature = "vclient", feature = "nat", feature = "socks"))]
+pub(crate) fn socks5_echo(proxy: SocketAddr, name: &str, msg: &[u8]) -> Vec<u8> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(proxy).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    let mut m = [0u8; 2];
+    s.read_exact(&mut m).unwrap();
+    assert_eq!(m, [5, 0]);
+    let mut req = vec![5, 1, 0, 3, name.len() as u8];
+    req.extend_from_slice(name.as_bytes());
+    req.extend_from_slice(&7u16.to_be_bytes());
+    s.write_all(&req).unwrap();
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).unwrap();
+    assert_eq!(rep[1], 0, "SOCKS reply {rep:?}");
+    s.write_all(msg).unwrap();
+    let mut got = vec![0u8; msg.len()];
+    s.read_exact(&mut got).unwrap();
+    got
+}
+
+/// The whole scenario: a SOCKS5 client on the host reaches a TCP echo
+/// server on the far side of the tunnel, through a vclient, a NAT whose
+/// outside address IPCP assigned, and the VPN; the name it asks for
+/// resolves through the tunnel with the DNS servers IPCP gave.
+#[cfg(all(feature = "vclient", feature = "nat", feature = "socks"))]
+#[test]
+fn socks5_through_vclient_nat_and_vpn_reaches_the_far_side() {
+    use crate::nat::Nat;
+    use crate::vclient::{Client as VClient, ClientConfig};
+
+    let udp = echo_far_end();
     // Our side: vclient -> NAT -> VPN, the NAT's outside from IPCP and the
     // vclient's DNS too.
     let vpn = Vpn::new(plain_config(udp.addr));
@@ -666,28 +694,8 @@ fn socks5_through_vclient_nat_and_vpn_reaches_the_far_side() {
     )
     .unwrap();
     socks.spawn().unwrap();
-
-    // SOCKS5, no auth, CONNECT echo.test:7 by name.
-    let mut s = std::net::TcpStream::connect(socks.local_addr()).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    s.write_all(&[5, 1, 0]).unwrap();
-    let mut m = [0u8; 2];
-    s.read_exact(&mut m).unwrap();
-    assert_eq!(m, [5, 0]);
-    let name = b"echo.test";
-    let mut req = vec![5, 1, 0, 3, name.len() as u8];
-    req.extend_from_slice(name);
-    req.extend_from_slice(&7u16.to_be_bytes());
-    s.write_all(&req).unwrap();
-    let mut rep = [0u8; 10];
-    s.read_exact(&mut rep).unwrap();
-    assert_eq!(rep[1], 0, "SOCKS reply {rep:?}");
-    s.write_all(b"hello through the tunnel").unwrap();
-    let mut got = vec![0u8; 24];
-    s.read_exact(&mut got).unwrap();
+    let got = socks5_echo(socks.local_addr(), "echo.test", b"hello through the tunnel");
     assert_eq!(&got, b"hello through the tunnel");
-    drop(s);
-
     socks.close();
     vpn.disconnect();
 }
