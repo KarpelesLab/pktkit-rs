@@ -178,7 +178,7 @@ impl EspIn {
         }
         let iv = &signed[SEQ_LEN..SEQ_LEN + bs];
         let mut pt = signed[SEQ_LEN + bs..].to_vec();
-        if pt.len() % bs != 0 {
+        if !pt.len().is_multiple_of(bs) {
             return Err(invalid("ESP ciphertext is not block aligned"));
         }
         self.keys.cipher.decrypt(iv, &mut pt)?;

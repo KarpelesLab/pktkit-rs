@@ -159,13 +159,13 @@ struct IkeSuite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum P1Step {
     /// Main Mode: sent message 1, waiting for the SA reply.
-    AwaitSa,
+    MainSa,
     /// Main Mode: sent message 3, waiting for KE/Nr.
-    AwaitKe,
+    MainKe,
     /// Main Mode: sent message 5, waiting for IDir/HASH_R.
-    AwaitId,
+    MainId,
     /// Aggressive Mode: sent message 1, waiting for message 2.
-    AwaitAggressive,
+    Aggressive,
 }
 
 /// A phase 1 exchange in progress.
@@ -789,18 +789,12 @@ impl Session {
             ];
             pl.extend(vids.iter().map(|v| (PL_VID, *v)));
             let chain = build_chain(&pl)?;
-            (
-                P1Step::AwaitAggressive,
-                EXCH_AGGRESSIVE,
-                Some(dh),
-                ni,
-                chain,
-            )
+            (P1Step::Aggressive, EXCH_AGGRESSIVE, Some(dh), ni, chain)
         } else {
             let mut pl: Vec<(u8, &[u8])> = vec![(PL_SA, &sa_i_b)];
             pl.extend(vids.iter().map(|v| (PL_VID, *v)));
             let chain = build_chain(&pl)?;
-            (P1Step::AwaitSa, EXCH_MAIN, None, Vec::new(), chain)
+            (P1Step::MainSa, EXCH_MAIN, None, Vec::new(), chain)
         };
         let msg = plain_message(cky_i, [0; 8], exchange, 0, chain);
         let retx = self.push_ike(msg, now);
@@ -885,7 +879,7 @@ impl Session {
         if hdr.exchange == EXCH_INFO {
             return self.phase1_info(p1, hdr, data);
         }
-        let expect = if p1.step == P1Step::AwaitAggressive {
+        let expect = if p1.step == P1Step::Aggressive {
             EXCH_AGGRESSIVE
         } else {
             EXCH_MAIN
@@ -894,7 +888,7 @@ impl Session {
             return Err(Fail::Ignore);
         }
         match p1.step {
-            P1Step::AwaitSa => {
+            P1Step::MainSa => {
                 if hdr.flags & FLAG_ENCRYPTED != 0 || hdr.cky_r == [0; 8] {
                     return Err(Fail::Ignore);
                 }
@@ -918,10 +912,10 @@ impl Session {
                 p1.dh = Some(dh);
                 let msg = plain_message(p1.cky_i, p1.cky_r, EXCH_MAIN, 0, chain);
                 p1.retx = self.push_ike(msg, now);
-                p1.step = P1Step::AwaitKe;
+                p1.step = P1Step::MainKe;
                 Ok(false)
             }
-            P1Step::AwaitKe => {
+            P1Step::MainKe => {
                 if hdr.flags & FLAG_ENCRYPTED != 0 {
                     return Err(Fail::Ignore);
                 }
@@ -960,10 +954,10 @@ impl Session {
                 let msg =
                     encrypted_message(p1.cky_i, p1.cky_r, EXCH_MAIN, 0, chain, enc, &mut p1.iv)?;
                 p1.retx = self.push_ike(msg, now);
-                p1.step = P1Step::AwaitId;
+                p1.step = P1Step::MainId;
                 Ok(false)
             }
-            P1Step::AwaitId => {
+            P1Step::MainId => {
                 if hdr.flags & FLAG_ENCRYPTED == 0 {
                     return Err(Fail::Ignore);
                 }
@@ -981,7 +975,7 @@ impl Session {
                 p1.iv = iv;
                 Ok(true)
             }
-            P1Step::AwaitAggressive => {
+            P1Step::Aggressive => {
                 if hdr.flags & FLAG_ENCRYPTED != 0 || hdr.cky_r == [0; 8] {
                     return Err(Fail::Ignore);
                 }
@@ -2035,7 +2029,7 @@ pub(crate) fn decrypt_message(
 ) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let bs = enc.block_len();
     let ct = &data[HEADER_LEN..];
-    if ct.is_empty() || ct.len() % bs != 0 {
+    if ct.is_empty() || !ct.len().is_multiple_of(bs) {
         return Err(invalid("encrypted message is not block aligned"));
     }
     let next_iv = ct[ct.len() - bs..].to_vec();
