@@ -1,0 +1,138 @@
+name: L2TP/IPsec interop
+
+# The ipsec, l2tp and ppp clients against real servers: strongSwan as the
+# IKEv1 responder, xl2tpd + pppd as the LNS. The servers need root (xfrm,
+# /dev/ppp), which the runner has; the clients run unprivileged, as they
+# would in an application. See interop/l2tp/server.sh.
+
+on:
+  push:
+    branches: [master, wip/l2tp-interop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PKTKIT_IPSEC_PSK: pktkit-interop-psk
+  SERVER: 10.99.0.2
+
+jobs:
+  interop:
+    name: strongSwan + xl2tpd + pppd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install servers
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            strongswan strongswan-starter strongswan-charon xl2tpd ppp
+          ipsec --version
+          xl2tpd -v 2>&1 || true
+          pppd --version 2>&1 || true
+
+      - name: Build the tests
+        run: |
+          cargo test --features ipsec --lib --no-run
+          cargo test --features ipsec,l2tp,ppp --test l2tp_interop --no-run
+
+      - name: Server namespace and configuration
+        run: sudo interop/l2tp/server.sh setup
+
+      # Each case runs even when an earlier one failed, so one run shows
+      # every combination; the job still fails if any did.
+
+      - name: "L2TP + PPP (PAP, CHAP-MD5, MS-CHAPv2) against xl2tpd"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_L2TP_SERVER: ${{ env.SERVER }}:1701
+        run: |
+          sudo interop/l2tp/server.sh xl2tpd
+          cargo test --features ipsec,l2tp,ppp --test l2tp_interop -- \
+            --ignored --test-threads=1 --nocapture l2tp_ppp_
+
+      - name: "IPsec: start strongSwan and a UDP echo on 1701"
+        if: ${{ !cancelled() }}
+        run: |
+          sudo interop/l2tp/server.sh echo
+          sudo interop/l2tp/server.sh ipsec
+
+      - name: "IPsec Main Mode: aes128-sha1-modp2048"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_ECHO: "1"
+          PKTKIT_IPSEC_ALGS: aes128-sha1-14
+        run: cargo test --features ipsec --lib ipsec::tests::interop -- --ignored --nocapture
+
+      - name: "IPsec Main Mode: aes256-sha256-modp2048"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_ECHO: "1"
+          PKTKIT_IPSEC_ALGS: aes256-sha256-14
+        run: cargo test --features ipsec --lib ipsec::tests::interop -- --ignored --nocapture
+
+      - name: "IPsec Main Mode: 3des-sha1-modp2048"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_ECHO: "1"
+          PKTKIT_IPSEC_ALGS: 3des-sha1-14
+        run: cargo test --features ipsec --lib ipsec::tests::interop -- --ignored --nocapture
+
+      - name: "IPsec Main Mode: default proposal list"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_ECHO: "1"
+        run: cargo test --features ipsec --lib ipsec::tests::interop -- --ignored --nocapture
+
+      - name: "IPsec Aggressive Mode: aes128-sha1-modp2048"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_ECHO: "1"
+          PKTKIT_IPSEC_ALGS: aes128-sha1-14
+          PKTKIT_IPSEC_AGGRESSIVE: "1"
+        run: cargo test --features ipsec --lib ipsec::tests::interop -- --ignored --nocapture
+
+      - name: "L2TP/IPsec + PPP (PAP, CHAP-MD5, MS-CHAPv2), Main Mode"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_L2TP_IPSEC_SERVER: ${{ env.SERVER }}:500
+        run: |
+          sudo interop/l2tp/server.sh xl2tpd
+          cargo test --features ipsec,l2tp,ppp --test l2tp_interop -- \
+            --ignored --test-threads=1 --nocapture ipsec_l2tp_ppp_
+
+      - name: "L2TP/IPsec + PPP (MS-CHAPv2), Aggressive Mode"
+        if: ${{ !cancelled() }}
+        env:
+          PKTKIT_L2TP_IPSEC_SERVER: ${{ env.SERVER }}:500
+          PKTKIT_IPSEC_AGGRESSIVE: "1"
+        run: |
+          cargo test --features ipsec,l2tp,ppp --test l2tp_interop -- \
+            --ignored --test-threads=1 --nocapture ipsec_l2tp_ppp_mschapv2
+
+      - name: Server logs
+        if: ${{ always() }}
+        run: sudo interop/l2tp/server.sh logs
+
+      - name: Upload server logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: l2tp-interop-logs
+          path: |
+            /var/log/charon.log
+            /var/log/xl2tpd.log
+            /var/log/pppd.log
+            /var/log/udp-echo.log
+          if-no-files-found: ignore

@@ -1,0 +1,17 @@
+# pppd on the LNS side. Every client authentication protocol under test is
+# allowed; pppd asks for MS-CHAPv2 first and the client's LCP Nak steers it
+# to the one that client accepts.
+auth
+require-pap
+require-chap
+require-mschap-v2
+ms-dns @DNS1@
+ms-dns @DNS2@
+mtu 1400
+mru 1400
+nodefaultroute
+noproxyarp
+lcp-echo-interval 30
+lcp-echo-failure 4
+debug
+logfile /var/log/pppd.log

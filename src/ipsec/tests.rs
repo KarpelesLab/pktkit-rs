@@ -1943,7 +1943,8 @@ fn losing_phase1_for_good_takes_the_session_down() {
 /// responder on loopback); `PKTKIT_IPSEC_ALGS=3des-sha1-2` offers only that
 /// cipher, hash and group. With `PKTKIT_IPSEC_ECHO=1` the server is expected
 /// to answer UDP to port 1701 with `echo:` and the payload; otherwise only
-/// the SAs coming up is checked.
+/// the SAs coming up is checked. `PKTKIT_IPSEC_AGGRESSIVE=1` uses Aggressive
+/// Mode. `interop/l2tp/server.sh` sets up strongSwan for this.
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "needs an external IKEv1 server"]
@@ -1975,6 +1976,9 @@ fn interop() {
             .esp_proposals(vec![EspProposal::new(cipher, integ)])
             .dh_group(group)
             .allow_modp1024(group == DhGroup::Modp1024);
+    }
+    if std::env::var("PKTKIT_IPSEC_AGGRESSIVE").is_ok_and(|v| v == "1") {
+        cfg = cfg.aggressive(true);
     }
     let client = Client::connect(cfg).unwrap();
     assert_eq!(client.state(), State::Established);
