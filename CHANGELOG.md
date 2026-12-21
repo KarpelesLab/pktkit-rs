@@ -69,6 +69,9 @@ semantic versioning once it reaches 1.0.
   MODP groups 14–16 (MODP-1024 on explicit opt-in), optional PFS, phase 2
   rekeying, DPD, DELETE and NAT keepalives. `ipsec::Session` is the
   sans-I/O core; `ipsec::Client` drives it over a host UDP socket.
+- `ipsec::Client::connect_cancellable(cfg, &AtomicBool)`: `connect`, giving
+  up with `Interrupted` within about 50 ms of the flag being set, deleting
+  whatever was already negotiated.
 
 #### L2TP/IPsec VPN client (`l2tp-vpn`)
 
@@ -90,6 +93,15 @@ semantic versioning once it reaches 1.0.
 - `VpnConfig::ipcp_grace` (default 10 s): IPCP closing on its own is
   reported through `on_down` at once; if it is not back within the grace
   period, the VPN tears down and reconnects with backoff.
+- `Vpn::disconnect` no longer waits for the server to acknowledge the
+  goodbyes: it returns once the callbacks are done and LCP's goodbye is
+  sent, and a background thread retransmits the goodbyes (LCP
+  Terminate-Request, then L2TP CDN and StopCCN, RFC 2661 §5.7) for a few
+  seconds at most before closing the sockets and deleting the IPsec SAs.
+  `Vpn::disconnect_and_wait(timeout)` waits for the goodbyes too. A
+  disconnect during the IPsec handshake cuts it short. Closing a spec
+  topology waits for an `l2tp` device's goodbyes, 8 s at most.
+- Spec device `l2tp` takes `ipcp_grace`.
 
 #### NAT (`nat`)
 

@@ -162,6 +162,11 @@ pub(crate) static TYPE: TypeInfo = TypeInfo {
             "cap on the doubling wait between attempts (default 60s)",
         ),
         Field::opt(
+            "ipcp_grace",
+            Kind::Duration,
+            "how long IPCP may stay down, the server renegotiating it, before the VPN reconnects (default 10s)",
+        ),
+        Field::opt(
             "connect",
             Kind::Ref(Want::Link),
             "where the tunnel's traffic goes (usually a NAT connects here instead)",
@@ -234,6 +239,23 @@ fn check(f: &Fields) -> crate::Result<()> {
     Ok(())
 }
 
+/// The keys that set how the VPN connects and reconnects.
+#[cfg(not(target_family = "wasm"))]
+fn timers(cfg: &mut crate::l2tp::VpnConfig, f: &Fields) {
+    if let Some(d) = f.duration("connect_timeout") {
+        cfg.connect_timeout = d;
+    }
+    if let Some(r) = f.bool("reconnect") {
+        cfg.reconnect = r;
+    }
+    if let Some(d) = f.duration("reconnect_max") {
+        cfg.backoff_max = d;
+    }
+    if let Some(d) = f.duration("ipcp_grace") {
+        cfg.ipcp_grace = d;
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn build(
     ctx: &mut crate::spec::build::Ctx<'_>,
@@ -268,15 +290,7 @@ fn build(
     if let Some(m) = f.int("mru") {
         cfg.ppp = cfg.ppp.mru(m as u16);
     }
-    if let Some(d) = f.duration("connect_timeout") {
-        cfg.connect_timeout = d;
-    }
-    if let Some(r) = f.bool("reconnect") {
-        cfg.reconnect = r;
-    }
-    if let Some(d) = f.duration("reconnect_max") {
-        cfg.backoff_max = d;
-    }
+    timers(&mut cfg, f);
     #[cfg(feature = "ipsec")]
     if let Some(psk) = f.secret("psk") {
         cfg.ipsec = Some(ipsec_config(ctx.secret(psk)?.as_str(), f.table("ipsec")));
@@ -300,7 +314,13 @@ fn build(
     vpn.on_down(move |why| eprintln!("pktkit: {name}: down: {why}"));
     vpn.start()?;
     ctx.log(&format!("connecting to {server} ({over})"));
-    Ok(Built::new(vpn.clone(), Node::L3(vpn)))
+    let mut built = Built::new(vpn.clone(), Node::L3(vpn.clone()));
+    // A topology closes on its way out of the process: let the server hear
+    // the goodbyes, which `disconnect` alone leaves to a background thread.
+    built.on_close.push(Box::new(move || {
+        vpn.disconnect_and_wait(std::time::Duration::from_secs(8));
+    }));
+    Ok(built)
 }
 
 #[cfg(all(feature = "ipsec", not(target_family = "wasm")))]
@@ -534,6 +554,29 @@ mod tests {
         assert_eq!(super::ipsec_config("k", None).server.port(), 500);
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn timers_from_keys() {
+        use std::time::Duration;
+        let s = ok(&format!(
+            "{BASE}connect_timeout = '5s'\nreconnect = false\nreconnect_max = '2m'\n\
+             ipcp_grace = '1500ms'\n"
+        ));
+        let mut cfg = crate::l2tp::VpnConfig::new("x", "a", "b");
+        super::timers(&mut cfg, &s.devices[0].fields);
+        assert_eq!(cfg.connect_timeout, Duration::from_secs(5));
+        assert!(!cfg.reconnect);
+        assert_eq!(cfg.backoff_max, Duration::from_secs(120));
+        assert_eq!(cfg.ipcp_grace, Duration::from_millis(1500));
+        // Absent keys keep the defaults.
+        let s = ok(BASE);
+        let mut cfg = crate::l2tp::VpnConfig::new("x", "a", "b");
+        super::timers(&mut cfg, &s.devices[0].fields);
+        assert_eq!(cfg.ipcp_grace, Duration::from_secs(10));
+        let e = err(&format!("{BASE}ipcp_grace = 'soon'\n"));
+        assert!(e.contains("ipcp_grace"), "{e}");
+    }
+
     #[cfg(not(feature = "ipsec"))]
     #[test]
     fn psk_needs_the_ipsec_feature() {
@@ -614,6 +657,7 @@ mod tests {
         assert_eq!(got, b"spec");
         topo.close();
         assert_eq!(vpn.state(), crate::l2tp::VpnState::Closed);
+        // Closing the topology waits for the goodbyes.
         assert!(
             far.server.seen().ends_with(&[14, 4]),
             "{:?}",

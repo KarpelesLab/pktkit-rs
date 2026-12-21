@@ -16,6 +16,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -162,6 +163,43 @@ struct Session {
     lower: Lower,
 }
 
+/// Where the current session lives. PPP's output finds it here, the
+/// goodbyes of a session being torn down included, so tear-down can run on
+/// a thread of its own without the VPN.
+type Slot = Arc<Mutex<Option<Arc<Session>>>>;
+
+/// The tear-downs still saying goodbye, on threads of their own.
+#[derive(Debug, Default)]
+struct Teardowns {
+    running: Mutex<usize>,
+    /// Signalled with `running` whenever one ends, and on `disconnect`.
+    cv: Condvar,
+}
+
+impl Teardowns {
+    fn idle(&self) -> bool {
+        *lock(&self.running) == 0
+    }
+
+    /// Wait until none is running, or until `deadline`. Returns whether
+    /// none is.
+    fn wait_idle(&self, deadline: Instant) -> bool {
+        let mut n = lock(&self.running);
+        while *n > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            n = self
+                .cv
+                .wait_timeout(n, crate::time::wait_slice(deadline - now))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
 /// A link change PPP reported, for the supervisor to pass on to the
 /// callbacks.
 #[derive(Debug)]
@@ -234,15 +272,24 @@ struct Ctl {
 /// The background thread [`start`](Self::start) runs keeps the VPN alive
 /// until [`disconnect`](Self::disconnect): dropping the last `Arc`
 /// elsewhere does not stop it.
+///
+/// [`disconnect`](Self::disconnect) does not wait for the server to
+/// acknowledge the goodbyes: those carry on in the background, retransmitted
+/// for a few seconds at most, and the tunnel's resources go once they are
+/// done. [`disconnect_and_wait`](Self::disconnect_and_wait) waits for them.
 pub struct Vpn {
     cfg: VpnConfig,
     ppp: Arc<Ppp>,
-    session: Mutex<Option<Arc<Session>>>,
+    session: Slot,
     ctl: Mutex<Ctl>,
     /// Signalled with `ctl` on every change to it.
     cv: Condvar,
     up_fns: Mutex<Vec<UpFn>>,
     down_fns: Mutex<Vec<DownFn>>,
+    /// Set by `disconnect`, for the IPsec handshake to give up on: it
+    /// cannot wait on `ctl`.
+    cancel: AtomicBool,
+    teardowns: Arc<Teardowns>,
 }
 
 impl fmt::Debug for Vpn {
@@ -274,7 +321,7 @@ impl Vpn {
         let vpn = Arc::new(Vpn {
             cfg,
             ppp,
-            session: Mutex::new(None),
+            session: Slot::default(),
             ctl: Mutex::new(Ctl {
                 state: VpnState::Idle,
                 started: false,
@@ -293,6 +340,8 @@ impl Vpn {
             cv: Condvar::new(),
             up_fns: Mutex::new(Vec::new()),
             down_fns: Mutex::new(Vec::new()),
+            cancel: AtomicBool::new(false),
+            teardowns: Arc::default(),
         });
         vpn.wire_ppp();
         vpn
@@ -300,9 +349,12 @@ impl Vpn {
 
     /// PPP outlives the sessions: its callbacks find the current one.
     fn wire_ppp(self: &Arc<Self>) {
-        let w = Arc::downgrade(self);
+        // The slot, not the VPN: a tear-down that outlives the VPN still
+        // gets its LCP Terminate-Request out.
+        let slot = self.session.clone();
         self.ppp.set_lower_output(move |frame| {
-            if let Some(s) = w.upgrade().and_then(|v| v.current()) {
+            let s = lock(&slot).clone();
+            if let Some(s) = s {
                 // A lost frame is PPP's to retransmit, or TCP's.
                 let _ = s.l2tp.send_ppp(frame);
             }
@@ -532,16 +584,31 @@ impl Vpn {
     /// StopCCN, then the IPsec DELETEs) and stop reconnecting. Idempotent.
     ///
     /// Waits for the [`on_down`](Self::on_down) callbacks of a link that
-    /// was up, and a few seconds at most for the goodbyes; no callback runs
-    /// after it returns. Called from a callback, it only asks for all that
-    /// and returns at once.
+    /// was up, and for the goodbyes to be sent, but not for the server to
+    /// acknowledge them: a background thread retransmits them as the
+    /// protocols want, for a few seconds at most, then closes the sockets
+    /// and deletes the SAs (see
+    /// [`disconnect_and_wait`](Self::disconnect_and_wait)). An attempt
+    /// under way, IPsec handshake included, is cut short. No callback runs
+    /// after it returns, and the [packet handler](L3Device::set_handler)
+    /// is given no further packets. Called from a callback, it only asks
+    /// for all that and returns at once.
+    ///
+    /// It is safe from the packet handler too, where it returns as
+    /// promptly: the goodbyes' answers arrive on that handler's thread,
+    /// which is why nothing here waits for them.
     ///
     /// [`L3Device::close`] does the same.
     pub fn disconnect(&self) {
+        self.cancel.store(true, Ordering::Release);
         let mut c = self.lock_ctl();
         if !c.closed {
             c.closed = true;
             self.cv.notify_all();
+            // The background thread may be waiting for a tear-down, which
+            // it now leaves to finish alone.
+            let _g = lock(&self.teardowns.running);
+            self.teardowns.cv.notify_all();
             if !c.started {
                 c.state = VpnState::Closed;
                 return;
@@ -567,8 +634,9 @@ impl Vpn {
         while c.dispatching || c.reported.is_some() {
             c = self.cv.wait(c).unwrap_or_else(|e| e.into_inner());
         }
-        // Then it tears down; give it the time the goodbyes take, and a
-        // little more.
+        // Then it hands the tear-down to a thread of its own and stops. Only
+        // a host name being resolved could hold it up: bounded, all the
+        // same.
         let deadline = Instant::now() + GOODBYE_WAIT * 3;
         while c.state != VpnState::Closed {
             let now = Instant::now();
@@ -581,6 +649,28 @@ impl Vpn {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+
+    /// [`disconnect`](Self::disconnect), then wait up to `timeout` for the
+    /// goodbyes to be acknowledged (or given up on) and the tunnel's
+    /// sockets and threads to be gone. Returns whether they are.
+    ///
+    /// A server that does not answer holds it for a few seconds: L2TP
+    /// retransmits StopCCN for a while (RFC 2661 §5.7). It returns `false`
+    /// at once from a callback, which the tear-down waits for; from the
+    /// packet handler, whose thread carries the answers, it waits out
+    /// `timeout` or the retransmissions.
+    pub fn disconnect_and_wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        self.disconnect();
+        {
+            let c = self.lock_ctl();
+            if c.started && (c.state != VpnState::Closed || c.supervisor.is_some()) {
+                // From a callback: nothing has been torn down yet.
+                return false;
+            }
+        }
+        self.teardowns.wait_idle(deadline)
     }
 
     /// The background thread: attempt, hold, tear down, back off, again.
@@ -823,7 +913,7 @@ impl Vpn {
             let mut icfg = icfg.clone();
             icfg.server = SocketAddr::new(ip, icfg.server.port());
             let (local, remote) = IpsecTransport::ports_of(&icfg);
-            let ipsec = crate::ipsec::Client::connect(icfg)?;
+            let ipsec = crate::ipsec::Client::connect_cancellable(icfg, &self.cancel)?;
             let w = Arc::downgrade(self);
             ipsec.on_down(move |why| {
                 if let Some(v) = w.upgrade() {
@@ -878,33 +968,100 @@ impl Vpn {
     /// Take the current session down, top to bottom. `graceful` says
     /// goodbye at each layer first; otherwise only what is still alive
     /// below gets one.
+    ///
+    /// The goodbyes run on a thread of their own, as their answers may
+    /// arrive on the thread of a packet handler that is waiting in
+    /// `disconnect`. Reconnecting waits for them, as PPP is shared and must
+    /// be down before the next attempt; a closed VPN leaves them be.
     fn teardown(&self, graceful: bool) {
-        let session = self.current();
-        if graceful && !matches!(self.ppp.state(), PppState::Dead) {
+        let ppp_goodbye = graceful && !matches!(self.ppp.state(), PppState::Dead);
+        // Either way IP stops flowing here, before `disconnect` returns.
+        if ppp_goodbye {
             Ppp::close(&self.ppp);
+        } else {
+            self.ppp.lower_down();
+        }
+        let bye = Goodbye {
+            ppp: self.ppp.clone(),
+            slot: self.session.clone(),
+            session: self.current(),
+            ppp_goodbye,
+            teardowns: self.teardowns.clone(),
+        };
+        *lock(&self.teardowns.running) += 1;
+        let job = bye.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pktkit-vpn-bye".into())
+            .spawn(move || job.run());
+        match spawned {
+            Ok(_) => loop {
+                if self.teardowns.idle() || self.lock_ctl().closed {
+                    break;
+                }
+                // `disconnect` signals this condvar too, but not under the
+                // lock the check above took: wait in slices.
+                let n = lock(&self.teardowns.running);
+                if *n > 0 {
+                    drop(self.teardowns.cv.wait_timeout(n, Duration::from_millis(20)));
+                }
+            },
+            Err(_) => bye.run(),
+        }
+        self.lock_ctl().link = None;
+    }
+}
+
+/// One session's goodbyes, and the release of what carried it. Holds
+/// nothing of the VPN's but PPP and the session slot, so a VPN dropped
+/// meanwhile is freed.
+#[derive(Clone)]
+struct Goodbye {
+    ppp: Arc<Ppp>,
+    slot: Slot,
+    session: Option<Arc<Session>>,
+    /// PPP was sent an LCP Terminate-Request: wait for its answer.
+    ppp_goodbye: bool,
+    teardowns: Arc<Teardowns>,
+}
+
+impl Goodbye {
+    fn run(self) {
+        // Counted down however this ends.
+        struct Done(Arc<Teardowns>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                *lock(&self.0.running) -= 1;
+                self.0.cv.notify_all();
+            }
+        }
+        let _done = Done(self.teardowns.clone());
+        if self.ppp_goodbye {
             wait_for(GOODBYE_WAIT, || self.ppp.state() == PppState::Dead);
         }
         self.ppp.lower_down();
-        if let Some(s) = session {
-            let lower_alive = match &s.lower {
-                Lower::Udp(_) => true,
-                #[cfg(feature = "ipsec")]
-                Lower::Ipsec(c) => c.state() != crate::ipsec::State::Closed,
-            };
-            let _ = s.l2tp.close();
-            if lower_alive {
-                wait_for(GOODBYE_WAIT, || {
-                    matches!(s.l2tp.state(), L2tpState::Closed | L2tpState::Idle)
-                });
-            }
-            match &s.lower {
-                Lower::Udp(t) => t.close(),
-                #[cfg(feature = "ipsec")]
-                Lower::Ipsec(c) => c.close(),
-            }
+        let Some(s) = self.session else { return };
+        let lower_alive = match &s.lower {
+            Lower::Udp(_) => true,
+            #[cfg(feature = "ipsec")]
+            Lower::Ipsec(c) => c.state() != crate::ipsec::State::Closed,
+        };
+        let _ = s.l2tp.close();
+        if lower_alive {
+            // RFC 2661 §5.7: StopCCN is retransmitted until acknowledged;
+            // L2TP's own timer does that meanwhile.
+            wait_for(GOODBYE_WAIT, || {
+                matches!(s.l2tp.state(), L2tpState::Closed | L2tpState::Idle)
+            });
         }
-        *lock(&self.session) = None;
-        self.lock_ctl().link = None;
+        match &s.lower {
+            Lower::Udp(t) => t.close(),
+            #[cfg(feature = "ipsec")]
+            Lower::Ipsec(c) => c.close(),
+        }
+        let mut slot = lock(&self.slot);
+        if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &s)) {
+            *slot = None;
+        }
     }
 }
 
@@ -963,8 +1120,11 @@ impl Drop for Vpn {
         // Only reached once the background thread is done with the VPN (it
         // holds an `Arc`), or if it never ran: nothing left to stop but
         // PPP's timer, and nothing to wait for. The last `Arc` may well be
-        // the background thread's own, dropped on its way out.
-        self.ppp.lower_down();
+        // the background thread's own, dropped on its way out. A tear-down
+        // still running takes PPP down itself, once its goodbye is done.
+        if self.teardowns.idle() {
+            self.ppp.lower_down();
+        }
     }
 }
 

@@ -441,7 +441,11 @@ mod vpn {
         }
         ping_through(&vpn, &link);
         services_through(&vpn, &link);
-        vpn.disconnect();
+        // A live server acknowledges every goodbye.
+        assert!(
+            vpn.disconnect_and_wait(Duration::from_secs(10)),
+            "goodbyes not acknowledged"
+        );
         assert_eq!(vpn.state(), VpnState::Closed);
         assert!(vpn.link_info().is_none());
         assert!(vpn.l2tp().is_none(), "session left behind after disconnect");
@@ -511,7 +515,7 @@ mod vpn {
         assert!(control("xl2tpd"));
         down_then_up(&vpn, &downs, auth);
 
-        vpn.disconnect();
+        assert!(vpn.disconnect_and_wait(Duration::from_secs(10)));
         assert_eq!(vpn.state(), VpnState::Closed);
     }
 

@@ -318,7 +318,8 @@ reconnects with exponential backoff whenever the link drops; each up and
 down is printed to stderr. Usually a `nat` connects to it, with
 `outside_from` naming it, and `vclient`s take its DNS servers with
 `dns_from`. Plain L2TP (no `psk`) needs only the `l2tp` and `ppp`
-features. Object: `pktkit::l2tp::Vpn`.
+features. Closing the topology says goodbye to the server and waits a
+few seconds at most for it to answer. Object: `pktkit::l2tp::Vpn`.
 
 | key | | |
 | --- | --- | --- |
@@ -335,6 +336,7 @@ features. Object: `pktkit::l2tp::Vpn`.
 | `connect_timeout` | optional | duration one attempt may take to bring the link up (default 30s) |
 | `reconnect` | optional | reconnect after the link drops (default true) |
 | `reconnect_max` | optional | cap on the doubling wait between attempts (default 60s) |
+| `ipcp_grace` | optional | how long IPCP may stay down on an up link, the server renegotiating it, before the VPN reconnects (default 10s) |
 | `connect` | optional | where the tunnel's traffic goes, if not a NAT connecting here |
 
 The `ipsec` table, as `[device.ipsec]` after the device or inline as

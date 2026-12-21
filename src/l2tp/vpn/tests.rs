@@ -324,6 +324,8 @@ pub(crate) struct Server {
     lns: Mutex<Lns>,
     to_client: Mutex<Option<Sink>>,
     ip_out: Mutex<Option<Sink>>,
+    /// Drop everything the client sends: a server gone silent.
+    mute: AtomicBool,
 }
 
 impl Server {
@@ -332,12 +334,16 @@ impl Server {
             lns: Mutex::new(Lns::new()),
             to_client: Mutex::new(None),
             ip_out: Mutex::new(None),
+            mute: AtomicBool::new(false),
         })
     }
 
     /// Handle one datagram from the client. Nothing is locked while the
     /// outputs run: the far end may answer from inside its `send`.
     fn input(&self, d: &[u8]) {
+        if self.mute.load(Ordering::SeqCst) {
+            return;
+        }
         let (out, ip) = self.lns.lock().unwrap().handle(d);
         self.send_client(&out);
         if let Some(f) = &*self.ip_out.lock().unwrap() {
@@ -516,7 +522,7 @@ fn plain_udp_comes_up_carries_ip_and_closes_top_down() {
     vpn.on_up(move |l| *l2.lock().unwrap() = Some(l.local));
     assert_eq!(*late.lock().unwrap(), Some(ASSIGNED));
 
-    vpn.disconnect();
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(10)));
     assert_eq!(vpn.state(), VpnState::Closed);
     // LCP said goodbye before L2TP did: CDN, then StopCCN.
     assert!(srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
@@ -820,11 +826,116 @@ fn disconnect_while_the_tunnel_is_being_set_up() {
     wait_until(Duration::from_secs(2), "tunnel", || vpn.l2tp().is_some());
     let t0 = std::time::Instant::now();
     vpn.disconnect();
-    // Not the connect timeout: at most the unanswered StopCCN's wait.
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    // Neither the connect timeout nor the unanswered StopCCN's wait.
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
     assert_eq!(vpn.state(), VpnState::Closed);
     wait_supervisor_gone(&vpn);
     assert_eq!((calls.ups(), calls.downs()), (0, 0));
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(10)));
+}
+
+/// The tear-downs' threads are gone, and with them the last references
+/// to the sessions.
+fn wait_teardowns_gone(vpn: &Vpn) {
+    assert!(
+        vpn.teardowns
+            .wait_idle(Instant::now() + Duration::from_secs(10)),
+        "tear-down still running"
+    );
+    assert!(vpn.l2tp().is_none());
+}
+
+#[test]
+fn disconnect_from_the_packet_handler_is_prompt() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(fast_ppp(plain_config(udp.addr)));
+    let calls = Calls::watch(&vpn);
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let tunnel = vpn.l2tp().unwrap();
+    let took = Arc::new(Mutex::new(None));
+    {
+        let (w, took) = (Arc::downgrade(&vpn), took.clone());
+        // On the L2TP reader thread, which carries the goodbyes' answers.
+        vpn.set_handler(Arc::new(move |_| {
+            if let Some(v) = w.upgrade() {
+                let t0 = std::time::Instant::now();
+                v.disconnect();
+                *took.lock().unwrap() = Some(t0.elapsed());
+            }
+            Ok(())
+        }));
+    }
+    srv.inject_ip(&ipv4_udp(Ipv4Addr::new(192, 0, 2, 9), ASSIGNED, b"hang up"));
+    wait_until(Duration::from_secs(5), "handler ran", || {
+        took.lock().unwrap().is_some()
+    });
+    let took = took.lock().unwrap().unwrap();
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(vpn.state(), VpnState::Closed);
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+    // The server answers, so the goodbyes complete in good order.
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(10)));
+    assert_eq!(tunnel.state(), L2tpState::Closed);
+    assert!(srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
+    assert!(srv.seen().ends_with(&[msg::CDN, msg::STOPCCN]));
+    drop(tunnel);
+    wait_teardowns_gone(&vpn);
+    wait_supervisor_gone(&vpn);
+}
+
+#[test]
+fn disconnect_from_a_silent_server_is_prompt_and_wait_waits() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(fast_ppp(plain_config(udp.addr)));
+    let calls = Calls::watch(&vpn);
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let tunnel = Arc::downgrade(&vpn.l2tp().unwrap());
+    srv.mute.store(true, Ordering::SeqCst);
+
+    let t0 = std::time::Instant::now();
+    vpn.disconnect();
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert_eq!(vpn.state(), VpnState::Closed);
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+    // Still retransmitting in the background: LCP's goodbye, then L2TP's.
+    assert!(!vpn.disconnect_and_wait(Duration::from_millis(100)));
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(15)));
+    // Both goodbyes were given up on, within their bounds.
+    assert!(
+        t0.elapsed() < GOODBYE_WAIT * 2 + Duration::from_secs(2),
+        "{:?}",
+        t0.elapsed()
+    );
+    wait_teardowns_gone(&vpn);
+    wait_supervisor_gone(&vpn);
+    // Nothing holds the tunnel any more: its threads are gone or going.
+    wait_until(Duration::from_secs(2), "tunnel freed", || {
+        tunnel.upgrade().is_none()
+    });
+    assert_eq!((calls.ups(), calls.downs()), (1, 1));
+}
+
+#[test]
+fn dropping_the_vpn_while_the_goodbyes_run() {
+    let srv = Server::new();
+    let udp = UdpServer::start(srv.clone());
+    let vpn = Vpn::new(fast_ppp(plain_config(udp.addr)));
+    vpn.connect(Duration::from_secs(10)).unwrap();
+    let tunnel = Arc::downgrade(&vpn.l2tp().unwrap());
+    srv.mute.store(true, Ordering::SeqCst);
+    vpn.disconnect();
+    let weak = Arc::downgrade(&vpn);
+    drop(vpn);
+    // The tear-down holds no reference to the VPN...
+    wait_until(Duration::from_secs(1), "vpn freed", || {
+        weak.upgrade().is_none()
+    });
+    // ...and still frees the tunnel once its goodbyes are done.
+    wait_until(Duration::from_secs(15), "tunnel freed", || {
+        tunnel.upgrade().is_none()
+    });
 }
 
 #[test]
@@ -1126,7 +1237,7 @@ fn over_ipsec_l2tp_rides_esp_and_ip_flows() {
     let back = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(back.ends_with(b"over esp"));
 
-    vpn.disconnect();
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(10)));
     assert_eq!(vpn.state(), VpnState::Closed);
     // The goodbyes went over ESP, then the SAs were deleted.
     assert!(
@@ -1139,4 +1250,35 @@ fn over_ipsec_l2tp_rides_esp_and_ip_flows() {
     });
     stop.store(true, Ordering::Relaxed);
     thread.join().unwrap();
+}
+
+/// Disconnecting while IPsec negotiates cuts the handshake short, where
+/// it used to run until the handshake timed out.
+#[cfg(feature = "ipsec")]
+#[test]
+fn disconnect_during_the_ipsec_handshake_is_prompt() {
+    // Nothing answers: phase 1 retransmits until its timeout.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let icfg = crate::ipsec::Config::new(silent.local_addr().unwrap(), "psk")
+        .handshake_timeout(Duration::from_secs(30));
+    let cfg = VpnConfig::new("127.0.0.1", "alice", "s3cret")
+        .ipsec(icfg)
+        .connect_timeout(Duration::from_secs(30));
+    let vpn = Vpn::new(cfg);
+    let calls = Calls::watch(&vpn);
+    vpn.start().unwrap();
+    let mut buf = [0u8; 2048];
+    silent.recv_from(&mut buf).unwrap();
+    let t0 = std::time::Instant::now();
+    vpn.disconnect();
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert_eq!(vpn.state(), VpnState::Closed);
+    assert!(vpn.last_error().unwrap().contains("cancelled"));
+    wait_supervisor_gone(&vpn);
+    assert!(vpn.disconnect_and_wait(Duration::from_secs(5)));
+    assert!(vpn.ipsec().is_none());
+    assert_eq!((calls.ups(), calls.downs()), (0, 0));
 }
