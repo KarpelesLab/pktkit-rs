@@ -1870,6 +1870,35 @@ fn client_over_loopback_sockets() {
     server.join().unwrap();
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn connect_cancellable_gives_up_when_told() {
+    use std::net::UdpSocket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Nothing answers: the handshake would wait out its whole timeout.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let cfg = Config::new(silent.local_addr().unwrap(), "loopback psk")
+        .handshake_timeout(Duration::from_secs(30));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let t = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || Client::connect_cancellable(cfg, &cancel))
+    };
+    // The first Main Mode message is out: the handshake is under way.
+    let mut buf = [0u8; 2048];
+    silent.recv_from(&mut buf).unwrap();
+    let t0 = std::time::Instant::now();
+    cancel.store(true, Ordering::Release);
+    let e = t.join().unwrap().unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "{e}");
+}
+
 #[test]
 fn reauthenticates_phase1_before_it_expires() {
     let now = Instant::now();

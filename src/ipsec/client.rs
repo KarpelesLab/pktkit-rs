@@ -18,6 +18,10 @@ type DownHandler = Arc<dyn Fn(&DownReason) + Send + Sync>;
 /// The longest the reader thread blocks, so it notices `close` promptly.
 const MAX_WAIT: Duration = Duration::from_millis(250);
 
+/// The longest [`Client::connect_cancellable`] blocks between looks at its
+/// cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+
 struct Inner {
     socket: UdpSocket,
     session: Mutex<Session>,
@@ -58,6 +62,15 @@ impl Client {
     /// `cfg.server`, and start the background thread. Blocks until the SA is
     /// up or [`Config::handshake_timeout`] passes.
     pub fn connect(cfg: Config) -> crate::Result<Arc<Client>> {
+        Self::connect_cancellable(cfg, &AtomicBool::new(false))
+    }
+
+    /// [`connect`](Self::connect), giving up as soon as `cancel` is set:
+    /// another thread sets it to abandon the handshake, which then fails
+    /// with `Interrupted` within 50 ms or so. Whatever was
+    /// already negotiated with the server is deleted, as by
+    /// [`close`](Self::close).
+    pub fn connect_cancellable(cfg: Config, cancel: &AtomicBool) -> crate::Result<Arc<Client>> {
         cfg.validate()?;
         let unspecified = match cfg.server {
             SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -85,7 +98,7 @@ impl Client {
             closed: AtomicBool::new(false),
             local_addr,
         });
-        inner.handshake()?;
+        inner.handshake(cancel)?;
         let worker = inner.clone();
         let thread = std::thread::Builder::new()
             .name("pktkit-ipsec".into())
@@ -208,14 +221,25 @@ impl Inner {
         Ok(drain(&mut s))
     }
 
-    fn handshake(&self) -> crate::Result<()> {
+    fn handshake(&self, cancel: &AtomicBool) -> crate::Result<()> {
         {
             let mut s = lock(&self.session);
             self.flush(&mut s)?;
         }
         let mut buf = vec![0u8; 65536];
         loop {
-            for e in self.step(&mut buf, Duration::from_secs(1))? {
+            if cancel.load(Ordering::Acquire) {
+                // Phase 1 may be up already: the server should not keep
+                // an SA nobody will use until it times out.
+                let mut s = lock(&self.session);
+                s.close(Instant::now());
+                let _ = self.flush(&mut s);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "ipsec: connect cancelled",
+                ));
+            }
+            for e in self.step(&mut buf, CANCEL_POLL)? {
                 match e {
                     Event::Up => return Ok(()),
                     Event::Down(why) => {
