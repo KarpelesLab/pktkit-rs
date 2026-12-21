@@ -808,10 +808,11 @@ impl Assoc {
     /// Take replies from `dst` from now on.
     fn allow(&self, dst: SocketAddr) {
         let mut peers = self.peers.lock().unwrap();
-        if peers.len() >= MAX_UDP_PEERS && !peers.contains_key(&dst) {
-            if let Some(oldest) = peers.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k) {
-                peers.remove(&oldest);
-            }
+        let oldest = (peers.len() >= MAX_UDP_PEERS && !peers.contains_key(&dst))
+            .then(|| peers.iter().min_by_key(|(_, t)| **t).map(|(k, _)| *k))
+            .flatten();
+        if let Some(oldest) = oldest {
+            peers.remove(&oldest);
         }
         peers.insert(dst, Instant::now());
     }
