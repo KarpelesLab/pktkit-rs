@@ -120,6 +120,27 @@ ppp = [
     "purecrypto/rng",
 ]
 
+# Topology spec files: a TOML parser, the device/link/service model and the
+# builder that turns a spec into running devices. Pure std; each device type
+# a spec can name is behind the feature of the module it builds.
+spec = []
+
+# The `pktkit` command-line binary: `pktkit run topology.toml`. Pulls in the
+# device features its spec types build (not the Linux-only XDP family).
+cli = [
+    "spec",
+    "l2adapter",
+    "dhcp",
+    "impair",
+    "pcap",
+    "qemu",
+    "tuntap",
+    "slirp",
+    "vclient",
+    "nat",
+    "wg",
+]
+
 # Exposes crate-internal parser entry points to the fuzz targets and the
 # randomized robustness test. Not part of `full`; never enable it as a
 # dependent -- it is not covered by semver.
@@ -146,6 +167,8 @@ full = [
     "socks",
     "l2tp",
     "ppp",
+    "spec",
+    "cli",
 ]
 
 [dependencies]
@@ -173,6 +196,11 @@ purecrypto = { version = "0.9", optional = true, default-features = false, featu
 [lib]
 name = "pktkit"
 path = "src/lib.rs"
+
+[[bin]]
+name = "pktkit"
+path = "src/bin/pktkit.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "tcp_snapshot"

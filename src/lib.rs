@@ -235,3 +235,7 @@ pub mod l2tp;
 #[cfg(feature = "ppp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "ppp")))]
 pub mod ppp;
+
+#[cfg(feature = "spec")]
+#[cfg_attr(docsrs, doc(cfg(feature = "spec")))]
+pub mod spec;
