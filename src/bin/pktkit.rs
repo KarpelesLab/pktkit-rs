@@ -184,13 +184,14 @@ fn run(_: &str, _: bool) -> std::io::Result<()> {
 }
 
 fn types() {
-    let mut last = "";
-    for (section, name, summary) in pktkit::spec::type_summaries() {
-        if section != last {
-            println!("{section} types:");
-            last = section;
+    // Grouped here rather than relying on registry order: types gated by
+    // different features are registered wherever their feature block sits.
+    let all: Vec<_> = pktkit::spec::type_summaries().collect();
+    for section in ["device", "service"] {
+        println!("{section} types:");
+        for (_, name, summary) in all.iter().filter(|(s, _, _)| *s == section) {
+            println!("  {name:12} {summary}");
         }
-        println!("  {name:12} {summary}");
     }
     println!("\n`pktkit types <TYPE>` lists a type's keys.");
 }

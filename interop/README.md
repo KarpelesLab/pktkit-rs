@@ -15,6 +15,36 @@ Both sides check the decrypted packet byte for byte. Go may download modules
 on the first run. The exchange uses pipes, an in-memory bind and a channel
 TUN. It needs no root privileges, kernel module or QEMU guest.
 
+## L2TP/IPsec against strongSwan, xl2tpd and pppd
+
+The `ipsec`, `l2tp` and `ppp` clients, and the `l2tp::Vpn` that combines
+them, were first tested against responders written alongside them, which
+share their assumptions. This job runs them against the real servers
+instead: strongSwan as the IKEv1 PSK responder, xl2tpd as the LNS and
+pppd behind it, as root inside a network namespace that a veth pair joins
+to the host. The clients stay unprivileged on the host side, as in an
+application. The namespace keeps charon's xfrm policies from catching the
+client's own ESP-in-UDP traffic.
+
+[`l2tp/server.sh`](l2tp/server.sh) sets the servers up (`setup`, `ipsec`,
+`xl2tpd`, `services`, `kick-ppp`, `logs`; see its header) and needs root, so
+it runs in CI, in [`l2tp-interop.yml`](../.github/workflows/l2tp-interop.yml),
+rather than on a developer machine. The job covers:
+
+- IPsec alone: Main Mode with several proposals, and Aggressive Mode, carrying
+  a UDP echo on port 1701 (`ipsec::tests::interop`).
+- L2TP + PPP with PAP, CHAP-MD5 and MS-CHAPv2, over plain UDP and over IPsec
+  (`tests/l2tp_interop.rs`).
+- `l2tp::Vpn` over both, including reconnecting after pppd or xl2tpd goes
+  away, with HTTP and DNS reached through the tunnel.
+- [`l2tp/socks-e2e.sh`](l2tp/socks-e2e.sh): `pktkit run` on the shipped
+  `examples/topology/l2tp-socks.toml`, then `curl --socks5-hostname` through
+  it, before and after the server drops the PPP session.
+
+The tests are `#[ignore]` and skip unless their environment variables
+(`PKTKIT_L2TP_SERVER`, `PKTKIT_L2TP_IPSEC_SERVER`, `PKTKIT_IPSEC_PSK`, …) are
+set; the workflow shows the full set.
+
 ## vtcp against Linux
 
 Unit tests pit vtcp against itself, which proves it self-consistent and
