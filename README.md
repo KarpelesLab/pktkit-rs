@@ -82,6 +82,7 @@ features. The default feature set has no dependencies.
 | `socks`      | SOCKS4/4a/5 server on a host port, dialing out through a virtual network      |
 | `l2tp`       | L2TPv2 client (LAC): control channel and a PPP session over UDP               |
 | `ppp`        | PPP client engine (LCP, PAP/CHAP-MD5/MS-CHAPv2, IPCP) as an L3 device         |
+| `ipsec`      | IPsec client for L2TP/IPsec: IKEv1 PSK + ESP in UDP (NAT-T), userspace only   |
 | `spec`       | TOML topology spec files: parse, validate, build ([below](#topology-spec-files-and-the-pktkit-binary)) |
 | `cli`        | The `pktkit` binary, with every device type a spec can name                  |
 | `full`       | All of the above                                                              |
