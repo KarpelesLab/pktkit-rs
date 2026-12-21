@@ -578,10 +578,10 @@ fn server_stopccn_takes_the_link_down_and_it_reconnects() {
     });
     assert!(downs.lock().unwrap()[0].contains("StopCCN"), "{downs:?}");
     *srv.lns.lock().unwrap() = Lns::new();
+    // Up only once the callbacks have returned, a moment after they count.
     wait_until(Duration::from_secs(10), "back up", || {
-        ups.load(Ordering::SeqCst) == 2
+        ups.load(Ordering::SeqCst) == 2 && vpn.state() == VpnState::Up
     });
-    assert_eq!(vpn.state(), VpnState::Up);
     assert!(!Arc::ptr_eq(&first, &vpn.l2tp().unwrap()));
     assert_eq!(first.state(), L2tpState::Closed);
     vpn.disconnect();
@@ -661,8 +661,9 @@ fn ipcp_terminated_alone_comes_back_on_the_same_tunnel() {
     assert!(calls.downs.lock().unwrap()[0].contains("IPCP"));
     // ...and up again once PPP has renegotiated IPCP, LCP and the tunnel
     // untouched.
-    wait_until(Duration::from_secs(5), "back up", || calls.ups() == 2);
-    assert_eq!(vpn.state(), VpnState::Up);
+    wait_until(Duration::from_secs(5), "back up", || {
+        calls.ups() == 2 && vpn.state() == VpnState::Up
+    });
     assert!(Arc::ptr_eq(&tunnel, &vpn.l2tp().unwrap()));
     assert!(!srv.ppp_log().contains(&(LCP, 5)), "{:?}", srv.ppp_log());
     assert_eq!(vpn.link_info().unwrap().local, ASSIGNED);
