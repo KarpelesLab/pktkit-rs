@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 /// A parsed and validated spec file. Build it with
-/// [`build`](Spec::build) (not on wasm), or print it to see the resolved
+/// `build` (not on wasm), or print it to see the resolved
 /// graph.
 pub struct Spec {
     pub(crate) devices: Vec<Decl>,

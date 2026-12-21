@@ -15,6 +15,16 @@ fn ok(src: &str) -> Spec {
     Spec::parse(src).unwrap_or_else(|e| panic!("{e}\n---\n{src}"))
 }
 
+/// The hub types are core, so a spec naming only them parses with nothing
+/// but `spec` enabled.
+#[test]
+fn core_types_parse_without_device_features() {
+    let s = ok("[[device]]\nname = 'lan'\ntype = 'l2hub'\n\n\
+                [[device]]\nname = 'core'\ntype = 'l3hub'\n");
+    let text = s.to_string();
+    assert!(text.contains("lan") && text.contains("core"), "{text}");
+}
+
 /// The runnable example shipped in `examples/topology/`.
 #[cfg(all(feature = "slirp", feature = "vclient"))]
 const SLIRP_EXAMPLE: &str = include_str!("../../examples/topology/vclient-slirp.toml");

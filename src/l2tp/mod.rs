@@ -9,8 +9,8 @@
 //!
 //! The client does not own a socket. It sends through a [`Transport`] and
 //! is fed received datagrams through [`Client::input`], so the same client
-//! runs over a plain UDP socket ([`UdpTransport`], or the
-//! [`Client::connect_udp`] shortcut) or inside an IPsec ESP channel.
+//! runs over a plain UDP socket (`UdpTransport`, or the
+//! `Client::connect_udp` shortcut) or inside an IPsec ESP channel.
 //!
 //! PPP itself is the caller's: [`Client::send_ppp`] carries a frame to the
 //! LNS and [`Client::set_ppp_handler`] receives them.

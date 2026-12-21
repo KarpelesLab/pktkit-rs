@@ -68,7 +68,7 @@ pub struct Config {
     pub data_sequencing: bool,
     /// Put the optional Length field in data messages. Default `false`.
     pub data_length: bool,
-    /// Local address for [`Client::connect_udp`](super::Client::connect_udp).
+    /// Local address for `Client::connect_udp`.
     /// `None` binds the unspecified address of the server's family, port 0.
     pub local_addr: Option<SocketAddr>,
 }

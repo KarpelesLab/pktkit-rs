@@ -138,7 +138,7 @@ struct TimerCtl {
 /// carrying PPP.
 ///
 /// Received datagrams are handed to [`input`](Self::input) by whoever owns
-/// the transport; [`UdpTransport`](super::UdpTransport) does that from its
+/// the transport; `UdpTransport` does that from its
 /// reader thread. Timers run on a background thread started by
 /// [`start`](Self::start) on native targets; on WebAssembly the embedder
 /// calls [`tick`](Self::tick) instead.
@@ -222,7 +222,7 @@ impl Client {
 
     /// Send SCCRQ and, on native targets, start the timer thread. Returns
     /// immediately; watch [`state`](Self::state), or use
-    /// [`connect`](Self::connect) to wait.
+    /// `connect` to wait.
     pub fn start(self: &Arc<Self>) -> Result<()> {
         self.begin(Instant::now())?;
         #[cfg(not(target_family = "wasm"))]

@@ -31,7 +31,7 @@
 //! [`Session`] is the whole protocol as a sans-I/O state machine: feed it
 //! datagrams and the clock, and it hands back datagrams to send and events.
 //! It builds on every target, WebAssembly included. On native targets
-//! [`Client`] drives a `Session` over a host UDP socket and a background
+//! `Client` drives a `Session` over a host UDP socket and a background
 //! thread.
 //!
 //! # Not covered
@@ -171,7 +171,7 @@ impl fmt::Debug for Identity {
     }
 }
 
-/// Where a [`Session`] or [`Client`] is in its life.
+/// Where a [`Session`] or `Client` is in its life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum State {
@@ -186,7 +186,7 @@ pub enum State {
     Closed,
 }
 
-/// Configuration for a [`Session`] or [`Client`].
+/// Configuration for a [`Session`] or `Client`.
 ///
 /// Only the server and the pre-shared key are required; the defaults offer
 /// what current servers accept (AES-256/AES-128/3DES with SHA2-256/SHA-1 and

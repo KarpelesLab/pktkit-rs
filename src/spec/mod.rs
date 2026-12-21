@@ -27,8 +27,8 @@
 //! are all errors carrying the line and column at fault. An L3 device that
 //! connects to an L2 one gets an `l2adapter` in between implicitly.
 //!
-//! [`Spec::build`] then builds the devices (dependencies first), wires the
-//! links and starts the services, returning a [`Topology`] that owns it
+//! `Spec::build` then builds the devices (dependencies first), wires the
+//! links and starts the services, returning a `Topology` that owns it
 //! all. Printing a [`Spec`] shows the resolved graph, as `pktkit check`
 //! does.
 //!

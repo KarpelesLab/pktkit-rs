@@ -107,7 +107,7 @@ jobs:
       # who enabled one feature, so check a few subsets too.
       - name: Docs for feature subsets
         run: |
-          for f in "" l2adapter dhcp "l2adapter dhcp" pcap impair qemu tuntap afpacket xdp afxdp vtcp nat slirp vclient https wg ovpn; do
+          for f in "" l2adapter dhcp "l2adapter dhcp" pcap impair qemu tuntap afpacket xdp afxdp vtcp nat slirp vclient https wg ovpn socks "socks vclient" l2tp ppp ipsec spec cli; do
             echo "--- features: ${f:-default} ---"
             cargo check --all-targets --features "$f"
             cargo doc --no-deps --features "$f"
