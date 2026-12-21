@@ -80,7 +80,8 @@ features. The default feature set has no dependencies.
 | `wg`         | WireGuard tunnel (Noise IK + transport)                                       |
 | `ovpn`       | OpenVPN server with TLS control, AES and ChaCha20-Poly1305                    |
 | `socks`      | SOCKS4/4a/5 server on a host port, dialing out through a virtual network      |
-
+| `l2tp`       | L2TPv2 client (LAC): control channel and a PPP session over UDP               |
+| `ppp`        | PPP client engine (LCP, PAP/CHAP-MD5/MS-CHAPv2, IPCP) as an L3 device         |
 | `spec`       | TOML topology spec files: parse, validate, build ([below](#topology-spec-files-and-the-pktkit-binary)) |
 | `cli`        | The `pktkit` binary, with every device type a spec can name                  |
 | `full`       | All of the above                                                              |
