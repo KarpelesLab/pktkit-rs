@@ -205,6 +205,9 @@ pub struct Nat {
     /// Allocates IDs for namespace-isolated inside sides.
     ns_counter: AtomicU64,
     ns_sides: Mutex<HashMap<u64, Arc<NatNsSide>>>,
+    /// Forwards added with [`add_port_forward_by_addr`](Nat::add_port_forward_by_addr),
+    /// as given: each is re-aimed at an attachment as devices come and go.
+    by_addr_forwards: Mutex<Vec<PortForward>>,
 
     /// Self-reference held in the `Arc` returned by `new`. The side
     /// devices need to find their parent without taking an `Arc<Nat>`
@@ -471,6 +474,7 @@ impl Nat {
             defragger: Mutex::new(None),
             ns_counter: AtomicU64::new(0),
             ns_sides: Mutex::new(HashMap::new()),
+            by_addr_forwards: Mutex::new(Vec::new()),
             self_ref: me.clone(),
             seqadj_used: AtomicBool::new(false),
             inside_routes: std::sync::RwLock::new(Vec::new()),
@@ -508,11 +512,37 @@ impl Nat {
         is_directed_broadcast(self.inside.addr(), ip)
     }
 
-    /// IPv4 address bound to the outside interface.
+    /// IPv4 address bound to the outside interface. `None` while it is
+    /// unspecified (`0.0.0.0`): an uplink that learns its address at run
+    /// time has not got one yet, and nothing is translated until it has.
     pub fn outside_addr(&self) -> Option<Ipv4Addr> {
         match self.outside.addr().addr() {
-            IpAddr::V4(a) => Some(a),
+            IpAddr::V4(a) if !a.is_unspecified() => Some(a),
             _ => None,
+        }
+    }
+
+    /// Change the outside address, for an uplink that is assigned one at
+    /// run time (PPP's IPCP, DHCP) and may get another on reconnecting.
+    ///
+    /// Setting the address it already has does nothing. A new one drops
+    /// every mapping and expectation: their sessions were seen by remotes
+    /// at the old address, so none of them could carry on, and replies
+    /// still on their way to the old address must not be let in on ports
+    /// that a new session may take. Port forwards and helpers stay. Until
+    /// the first address is set (`0.0.0.0/32` at construction), outbound
+    /// traffic is dropped.
+    pub fn set_outside_addr(&self, prefix: IpPrefix) {
+        if self.outside.addr() == prefix {
+            return;
+        }
+        let _ = self.outside.set_addr(prefix);
+        let mut inner = self.inner.lock().unwrap();
+        let inner = &mut *inner;
+        inner.expectations.retain(|_| false);
+        let reverse = &mut inner.reverse;
+        for (k, m) in inner.mappings.drain() {
+            Self::unbind_locked(reverse, k, &m);
         }
     }
 
@@ -877,6 +907,75 @@ impl Nat {
     /// Remove a previously-added port forward, and the session it carried.
     /// No-op if absent.
     pub fn remove_port_forward(&self, proto: u8, outside_port: u16) {
+        self.by_addr_forwards
+            .lock()
+            .unwrap()
+            .retain(|pf| (pf.proto, pf.outside_port) != (proto, outside_port));
+        self.remove_port_forward_keep(proto, outside_port);
+    }
+
+    /// Add a forward to whichever inside interface has
+    /// [`inside_ip`](PortForward::inside_ip), rather than to the namespace
+    /// [`namespace`](PortForward::namespace) names (which is ignored).
+    ///
+    /// A device that joined through [`L3Connector::connect_l3`] sits in a
+    /// namespace of its own, numbered as it attaches, so a forward to it
+    /// cannot be written down before it is there. This one follows the
+    /// device: it leads to the attachment whose device has the address, now
+    /// or once one attaches, and back to the shared inside interface
+    /// ([`inside`](Self::inside)) while none does. If two attachments have
+    /// the address, the first attached wins. Errors as
+    /// [`add_port_forward`](Self::add_port_forward) does for where it leads
+    /// now.
+    pub fn add_port_forward_by_addr(&self, pf: PortForward) -> Result<()> {
+        let mut aimed = pf.clone();
+        aimed.namespace = self.namespace_of(pf.inside_ip);
+        self.add_port_forward(aimed)?;
+        let mut list = self.by_addr_forwards.lock().unwrap();
+        list.retain(|f| (f.proto, f.outside_port) != (pf.proto, pf.outside_port));
+        list.push(pf);
+        Ok(())
+    }
+
+    /// The attachment whose device has `ip`, or 0 (the shared inside).
+    fn namespace_of(&self, ip: Ipv4Addr) -> u64 {
+        self.ns_sides
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.owns(ip))
+            .map(|s| s.ns)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Point each forward added by address at where its host is now, after
+    /// a device attached or left.
+    fn reaim_forwards(&self) {
+        let list = self.by_addr_forwards.lock().unwrap().clone();
+        for pf in list {
+            let ns = self.namespace_of(pf.inside_ip);
+            let current = self
+                .list_port_forwards()
+                .into_iter()
+                .find(|f| (f.proto, f.outside_port) == (pf.proto, pf.outside_port));
+            if current.as_ref().is_some_and(|f| f.namespace == ns) {
+                continue;
+            }
+            if current.is_some() {
+                self.remove_port_forward_keep(pf.proto, pf.outside_port);
+            }
+            let mut aimed = pf.clone();
+            aimed.namespace = ns;
+            // The port can only be busy if something else took it while the
+            // forward was gone; it then stays with that.
+            let _ = self.add_port_forward(aimed);
+        }
+    }
+
+    /// [`remove_port_forward`](Self::remove_port_forward), keeping a
+    /// forward added by address on the list to re-aim.
+    fn remove_port_forward_keep(&self, proto: u8, outside_port: u16) {
         let rk = NatRevKey {
             proto,
             port: outside_port,
@@ -2525,18 +2624,21 @@ impl L3Connector for Nat {
             ns,
             self.inside.addr(),
             self.self_ref.clone(),
+            Arc::downgrade(&dev),
         ));
 
         // Bidirectional wire-up.
         connect_l3(side.clone() as Arc<dyn L3Device>, dev);
 
         self.ns_sides.lock().unwrap().insert(ns, side);
+        self.reaim_forwards();
 
         let self_ref = self.self_ref.clone();
         Ok(Box::new(move || -> Result<()> {
             if let Some(nat) = self_ref.upgrade() {
                 nat.ns_sides.lock().unwrap().remove(&ns);
                 nat.cleanup_namespace(ns);
+                nat.reaim_forwards();
             }
             Ok(())
         }))
@@ -2630,16 +2732,30 @@ struct NatNsSide {
     handler: Mutex<Option<L3Handler>>,
     addr: Mutex<IpPrefix>,
     parent: Weak<Nat>,
+    /// The device attached here, whose address says which forwards added
+    /// by address lead to this namespace.
+    dev: Weak<dyn L3Device>,
 }
 
 impl NatNsSide {
-    fn new(ns: u64, addr: IpPrefix, parent: Weak<Nat>) -> NatNsSide {
+    fn new(ns: u64, addr: IpPrefix, parent: Weak<Nat>, dev: Weak<dyn L3Device>) -> NatNsSide {
         NatNsSide {
             ns,
             handler: Mutex::new(None),
             addr: Mutex::new(addr),
             parent,
+            dev,
         }
+    }
+
+    /// Whether the attached device has `ip` among its addresses.
+    fn owns(&self, ip: Ipv4Addr) -> bool {
+        let Some(dev) = self.dev.upgrade() else {
+            return false;
+        };
+        let mut found = false;
+        dev.for_each_addr(&mut |p| found |= p.addr() == IpAddr::V4(ip));
+        found
     }
     fn deliver(&self, pkt: &Packet) {
         let h = self.handler.lock().unwrap().clone();
@@ -5493,5 +5609,113 @@ mod tests {
         nat.inside().send(Packet::from_slice(&p)).unwrap();
         assert_eq!(src_port(o.lock().unwrap().last().unwrap()), old);
         assert!(nat.inner.lock().unwrap().ports.is_free(7000));
+    }
+
+    /// A host attached in a namespace of its own, at `addr`.
+    struct Host {
+        addr: IpPrefix,
+        tap: Tap,
+    }
+
+    impl L3Device for Host {
+        fn set_handler(&self, h: L3Handler) {
+            self.tap.set_handler(h);
+        }
+        fn send(&self, p: &Packet) -> Result<()> {
+            self.tap.send(p)
+        }
+        fn addr(&self) -> IpPrefix {
+            self.addr
+        }
+        fn set_addr(&self, _p: IpPrefix) -> Result<()> {
+            Ok(())
+        }
+        fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forward_by_addr_follows_the_attached_host() {
+        let (nat, i, _o) = setup();
+        let server = Ipv4Addr::new(10, 0, 0, 50);
+        // Added before the host attaches: it leads to the shared inside.
+        nat.add_port_forward_by_addr(PortForward::new(PROTO_TCP, 8080, server, 80))
+            .unwrap();
+        let syn = build_tcp(REMOTE, 4444, PUBLIC, 8080, 0x02);
+        nat.outside().send(Packet::from_slice(&syn)).unwrap();
+        assert_eq!(i.lock().unwrap().len(), 1);
+
+        let host = Arc::new(Host {
+            addr: pfx("10.0.0.50/24"),
+            tap: Tap::default(),
+        });
+        let cleanup = nat.connect_l3(host.clone()).unwrap();
+        let fwd = nat.port_forward(PROTO_TCP, 8080).unwrap();
+        assert_ne!(fwd.namespace, 0);
+        let syn = build_tcp(REMOTE, 4445, PUBLIC, 8080, 0x02);
+        nat.outside().send(Packet::from_slice(&syn)).unwrap();
+        assert_eq!(i.lock().unwrap().len(), 1);
+        let got = host.tap.got.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(&got[0][16..20], &server.octets());
+
+        // Gone again: back to the shared inside, not dropped.
+        cleanup().unwrap();
+        assert_eq!(nat.port_forward(PROTO_TCP, 8080).unwrap().namespace, 0);
+        // Removing it for good also stops it coming back.
+        nat.remove_port_forward(PROTO_TCP, 8080);
+        let _c = nat.connect_l3(host.clone()).unwrap();
+        assert!(nat.port_forward(PROTO_TCP, 8080).is_none());
+    }
+
+    #[test]
+    fn forward_by_addr_to_an_already_attached_host() {
+        let (nat, _i, _o) = setup();
+        let host = Arc::new(Host {
+            addr: pfx("10.0.0.60/24"),
+            tap: Tap::default(),
+        });
+        let _c = nat.connect_l3(host.clone()).unwrap();
+        nat.add_port_forward_by_addr(PortForward::new(
+            PROTO_UDP,
+            5353,
+            Ipv4Addr::new(10, 0, 0, 60),
+            53,
+        ))
+        .unwrap();
+        let p = build_udp(REMOTE, 1000, PUBLIC, 5353, b"q");
+        nat.outside().send(Packet::from_slice(&p)).unwrap();
+        assert_eq!(host.tap.got.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn outside_addr_set_at_run_time() {
+        let nat = Nat::new(pfx("10.0.0.1/24"), pfx("0.0.0.0/32"));
+        let out = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+        let o = out.clone();
+        nat.outside().set_handler(Arc::new(move |p| {
+            o.lock().unwrap().push(p.as_bytes().to_vec());
+            Ok(())
+        }));
+        assert_eq!(nat.outside_addr(), None);
+        let p = build_udp(INSIDE, 5000, REMOTE, 53, b"q");
+        // No address yet: nothing goes out, least of all from 0.0.0.0.
+        nat.inside().send(Packet::from_slice(&p)).unwrap();
+        assert!(out.lock().unwrap().is_empty());
+
+        nat.set_outside_addr(pfx("100.64.0.2/32"));
+        assert_eq!(nat.outside_addr(), Some(Ipv4Addr::new(100, 64, 0, 2)));
+        nat.inside().send(Packet::from_slice(&p)).unwrap();
+        assert_eq!(&out.lock().unwrap()[0][12..16], &[100, 64, 0, 2]);
+        assert_eq!(nat.inner.lock().unwrap().mappings.len(), 1);
+
+        // The same address again keeps the session; a new one drops it.
+        nat.set_outside_addr(pfx("100.64.0.2/32"));
+        assert_eq!(nat.inner.lock().unwrap().mappings.len(), 1);
+        nat.set_outside_addr(pfx("100.64.0.9/32"));
+        assert!(nat.inner.lock().unwrap().mappings.is_empty());
+        nat.inside().send(Packet::from_slice(&p)).unwrap();
+        assert_eq!(&out.lock().unwrap()[1][12..16], &[100, 64, 0, 9]);
     }
 }
